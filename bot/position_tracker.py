@@ -348,13 +348,26 @@ class PositionTracker:
         if not self.reporter or not self._trade_id:
             return False
         try:
+            # TP1 reverse-ноги с отрицательным net цикла закрывает строку
+            # (apply_hit_async), после чего main.py открывает СЛЕДУЮЩУЮ ногу на
+            # том же trade_id. Возвращаем строку в открытое состояние; накопленные
+            # pnl/commission намеренно не трогаем — они остаются результатом цикла.
             success = await self.reporter.patch_trade(self._trade_id, {
-                "direction":   direction,
-                "entry_price": entry_price,
-                "qty":         qty,
-                "new_leg":     True,  # API: закрыть текущую ногу и начать новую в trade_legs
-                "leg_pnl":     round(float(self._last_leg_pnl or 0.0), 4),
+                "direction":           direction,
+                "entry_price":         entry_price,
+                "qty":                 qty,
+                "new_leg":             True,  # API: закрыть текущую ногу и начать новую в trade_legs
+                "leg_pnl":             round(float(self._last_leg_pnl or 0.0), 4),
+                "is_open":             True,
+                "status":              "open",
+                "exit_time":           None,
+                "exit_reason":         None,
+                "cycle_close_reason":  None,
             })
+            self.log.warning(
+                f"[REPORTER] reopen trade #{self._trade_id} for next chain leg | "
+                f"dir={direction} entry={entry_price} qty={qty}"
+            )
             if not success:
                 self.log.warning(
                     f"[REPORTER] update_open_trade failed for trade #{self._trade_id}"

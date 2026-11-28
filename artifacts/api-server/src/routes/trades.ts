@@ -372,6 +372,10 @@ router.patch("/:id", async (req, res) => {
     }
 
     // Закрываем последнюю открытую ногу в истории цикла.
+    // При new_leg предыдущая нога уже закрыта выше, а НОВАЯ только что
+    // вставлена как is_open=true — повторное закрытие здесь закрыло бы её сразу
+    // закрыть и задублировать exit_* в trade_legs.
+    if (!newLeg) {
     try {
       const [openLeg] = await db
         .select({ id: tradeLegsTable.id })
@@ -423,6 +427,7 @@ router.patch("/:id", async (req, res) => {
       }
     } catch (e) {
       console.error(`[trade-legs] close leg for trade #${updated.id}:`, String(e));
+    }
     }
 
     // Модель B: прибыль НЕ зачисляется на внутренний счёт. При закрытии
