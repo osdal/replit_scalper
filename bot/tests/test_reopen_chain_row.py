@@ -63,3 +63,15 @@ def test_three_leg_chain_row_stays_open():
         assert rep.row["exit_reason"] is None
     assert len(rep.calls) == 3
     assert rep.row["direction"] == "LONG" and rep.row["qty"] == 402.0
+
+
+def test_intermediate_tp1_of_three_leg_chain_does_not_finalize():
+    import types
+    import main
+    # шаг1 и шаг2 продолжаются: report_result/убыток не считаем; шаг3 финальный
+    leg1 = types.SimpleNamespace(remaining_qty=1484.0)
+    leg2 = types.SimpleNamespace(remaining_qty=402.0)
+    leg3 = types.SimpleNamespace(remaining_qty=0.0)
+    assert main._tp1_chain_finalizes(leg1, True) is False
+    assert main._tp1_chain_finalizes(leg2, True) is False
+    assert main._tp1_chain_finalizes(leg3, False) is True
