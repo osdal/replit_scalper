@@ -1503,6 +1503,18 @@ _DEFERRED_REVERSE_SL_RETRY_SEC = float(os.getenv("DEFERRED_REVERSE_SL_RETRY_SEC"
 _deferred_reverse_sl: dict = {}
 
 
+def _tp1_chain_finalizes(position, chain_continues: bool) -> bool:
+    """True — TP1 reverse-ноги реально завершил цикл.
+
+    Промежуточный TP1 при отрицательном net цикла продолжает цепочку: в этом
+    случае ни report_result, ни финальная статистика убытка вызываться не
+    должны — их считает один раз финальное закрытие цепочки.
+    """
+    return (not chain_continues) and (
+        position is None or float(getattr(position, "remaining_qty", 0) or 0) <= 1e-6
+    )
+
+
 def _clear_deferred_reverse_sl(symbol: str) -> None:
     """Снять отложенный SL (reverse открылся, позиция закрылась или отказ не бановый)."""
     _deferred_reverse_sl.pop(symbol, None)
@@ -2810,6 +2822,7 @@ async def _run_live_or_paper(
                         _last_loss_time = time.time()
             return
         if hit == "TP1" and not pos.is_recovery:
+            chain_continues = False
             events.info(f"TP1_HIT | price={current_price} total_qty={pos.total_qty} remaining_qty={pos.remaining_qty} old_sl={pos.sl_price}")
             preset_before = getattr(pos, 'preset', None)
             # FIX B: reverse-нога не форсируется рынком, пока рабочий TP-лимит
@@ -2996,6 +3009,7 @@ async def _run_live_or_paper(
                             )
                             if tracker.position is not None:
                                 tracker.position.backstop_algo_id = order_mgr.backstop_algo_id
+                    chain_continues = True  # финальный result/statistics считает последнее закрытие
                     return  # Don't fall through to finalization — chain continues
                 _on_position_closed(preset_before)
             new_sl = tracker.position.sl_price if tracker.position else 'N/A'
@@ -3020,7 +3034,7 @@ async def _run_live_or_paper(
             # TP1 полностью закрыл позицию (tp1_close_pct=100) — сбрасываем глобальную
             # серию убытков, как для TP2/SL. Любая ПОЛОЖИТЕЛЬНАЯ сделка (в т.ч. rejected)
             # прерывает паузу; убыточная rejected не трогает счётчик (simulated=True).
-            if tracker.position is None or tracker.position.remaining_qty <= 0.000001:
+            if _tp1_chain_finalizes(tracker.position, chain_continues):
                 # Позиция закрыта (TP1 limit исполнился) — снимаем биржевой backstop,
                 # иначе останется висячий closePosition-ордер.
                 await order_mgr.cancel_all_tp_sl(pos.direction, mode=pos_mode)
