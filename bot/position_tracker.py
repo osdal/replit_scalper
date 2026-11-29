@@ -326,6 +326,8 @@ class PositionTracker:
                 "bb_lower":    signal.bb_lower,
                 "atr":         signal.atr,
                 "preset":      signal.preset,
+                # текущая нога цикла видна в дашборде ещё до закрытия
+                "chain_depth": int(getattr(self, "_last_chain_depth", 1) or 1),
             }
             if reject_reason:
                 # Отклонённая (но открытая) позиция: помечаем, чтобы исключить из статистики.
@@ -363,6 +365,7 @@ class PositionTracker:
                 "exit_time":           None,
                 "exit_reason":         None,
                 "cycle_close_reason":  None,
+                "chain_depth":         int(getattr(self, "_last_chain_depth", 1) or 1),
             })
             self.log.warning(
                 f"[REPORTER] reopen trade #{self._trade_id} for next chain leg | "
