@@ -941,6 +941,14 @@ export default function Dashboard() {
   const filteredTrades = selectedSymbol === "all"
     ? trades.filter((t) => t.status !== "rejected")
     : trades.filter((t) => t.status !== "rejected" && t.symbol === selectedSymbol);
+  // ── Reverse-цепочки: видны прямо в дашборде, без логов ────────────────────
+  const reverseOpen = allTradesRaw.filter(t => t.is_open && (t.chain_depth ?? 1) > 1);
+  const reverseRecent = allTradesRaw
+    .filter(t => (t.chain_depth ?? 1) > 1 || String(t.exit_reason || "").startsWith("REVERSE"))
+    .slice()
+    .sort((a, b) => String(b.exit_time || b.entry_time).localeCompare(String(a.exit_time || a.entry_time)))
+    .slice(0, 8);
+  const lastReverse = reverseRecent[0] || null;
   const IS_LIVE = import.meta.env.VITE_THEME === "live";
   // Inline backtest state
   const [btSymbol, setBtSymbol] = useState("BTCUSDT");
@@ -2048,6 +2056,25 @@ export default function Dashboard() {
                 <span className="ml-2 text-xs">окружение live, API :5001 — интерфейс намеренно красный, чтобы не путать с тестнетом</span>
               </div>
             )}
+            {/* Сводка reverse-цепочек — видна на любой вкладке */}
+            <div className="mb-3 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs">
+              <span className="font-semibold text-zinc-300">🔁 Reverse-цепочки</span>
+              <span className="text-zinc-400">
+                активных: <b className={reverseOpen.length ? "text-sky-300" : "text-zinc-300"}>{reverseOpen.length}</b>
+              </span>
+              {lastReverse ? (
+                <span className="text-zinc-400">
+                  последняя нога: <b className="text-zinc-200">{lastReverse.symbol}</b>{" "}
+                  шаг {lastReverse.chain_depth ?? "—"} ·{" "}
+                  <span className={String(lastReverse.exit_reason || "").startsWith("REVERSE") ? "text-amber-300" : "text-emerald-300"}>
+                    {lastReverse.exit_reason || (lastReverse.is_open ? "открыта" : "—")}
+                  </span>{" "}
+                  · {fmt(lastReverse.pnl, 3)} USD · {fmtTime(lastReverse.exit_time || lastReverse.entry_time)}
+                </span>
+              ) : (
+                <span className="text-zinc-500">пока ни одной цепочки</span>
+              )}
+            </div>
             <TabsList className="no-scrollbar flex h-9 w-full items-center justify-start gap-1 overflow-x-auto rounded-lg border border-zinc-800 bg-zinc-900 p-1">
               <TabsTrigger value="chart" className="shrink-0 px-2 text-xs data-[state=active]:bg-zinc-700 sm:px-3 sm:text-sm">
                 <TrendingUp className="w-4 h-4 mr-1.5" />PnL Chart
@@ -2113,6 +2140,61 @@ export default function Dashboard() {
                   Export CSV
                 </Button>
               </div>
+              <Card className="mb-3 border border-zinc-800 bg-zinc-900">
+                <CardHeader className="pb-2">
+                  <CardTitle className="text-sm text-zinc-300">
+                    Reverse-цепочки — последние ноги (без логов)
+                  </CardTitle>
+                </CardHeader>
+                <CardContent>
+                  {reverseRecent.length === 0 ? (
+                    <p className="text-xs text-zinc-500">Цепочек ещё не было.</p>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm">
+                        <thead>
+                          <tr className="border-b border-zinc-800 text-xs text-zinc-500">
+                            <th className="px-2 py-1 text-left">Время</th>
+                            <th className="px-2 py-1 text-left">Пара</th>
+                            <th className="px-2 py-1 text-left">Направление</th>
+                            <th className="px-2 py-1 text-center">Шаг</th>
+                            <th className="px-2 py-1 text-left">Что произошло</th>
+                            <th className="px-2 py-1 text-right">PnL</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {reverseRecent.map(t => {
+                            const reason = String(t.exit_reason || "");
+                            const opened = t.is_open || reason === "";
+                            return (
+                              <tr key={t.id} className="border-b border-zinc-800/50">
+                                <td className="px-2 py-1 text-xs text-zinc-400">{fmtTime(t.exit_time || t.entry_time)}</td>
+                                <td className="px-2 py-1 text-xs text-zinc-200">{t.symbol}</td>
+                                <td className="px-2 py-1 text-xs text-zinc-300">{t.direction}</td>
+                                <td className="px-2 py-1 text-center text-xs text-zinc-200">{t.chain_depth ?? "—"}</td>
+                                <td className="px-2 py-1 text-xs">
+                                  {opened ? (
+                                    <span className="text-sky-300">нога открыта, цепочка продолжается</span>
+                                  ) : reason === "REVERSE_BE" || reason === "TP1" || reason === "TP2" ? (
+                                    <span className="text-emerald-300">выход по TP — цикл закрыт</span>
+                                  ) : reason === "REVERSE_BACKSTOP" ? (
+                                    <span className="text-amber-300">backstop — цикл закрыт</span>
+                                  ) : (
+                                    <span className="text-zinc-400">{reason || "—"}</span>
+                                  )}
+                                </td>
+                                <td className={`px-2 py-1 text-right text-xs font-mono ${(t.pnl ?? 0) >= 0 ? "text-emerald-300" : "text-red-300"}`}>
+                                  {fmt(t.pnl, 3)}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
               <TradesTable trades={filteredTrades} />
             </TabsContent>
 
