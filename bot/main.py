@@ -3855,6 +3855,7 @@ async def _run_live_or_paper(
                                         )
                                     else:
                                         closed_by = "market"
+                                orig_trade_id = getattr(tracker, "_trade_id", None)
                                 pnl = await tracker.apply_hit_async(
                                     hit_type, current_price, candle_time_ms,
                                     closed_by=closed_by,
@@ -3887,16 +3888,110 @@ async def _run_live_or_paper(
                                 # Reverse-цикл, закрытый на бирже: строка trades
                                 # могла быть зафинализирована частично. Пересчёт
                                 # по полному окну [вход, флэт] до fallback-закрытия.
-                                if pos.is_reverse:
+                                #决定是否继续 цепочку: если откроем следующую ногу,
+                                # НЕ финализируем строку — она остаётся открытой для цикла.
+                                _continue_chain = bool(
+                                    pos.is_reverse and closed_by == "backstop"
+                                    and hit_type == "SL" and not is_rejected
+                                )
+                                if pos.is_reverse and not _continue_chain:
                                     await tracker.refinalize_cycle_after_flat(
                                         getattr(tracker, "_last_reverse_reason", None)
                                     )
+                                # ── Продолжение цепочки после backstop ──────────────
+                                # Если reverse-ногу закрыл биржевой backstop (цена
+                                # пошла против), открываем СЛЕДУЮЩУЮ ногу, как при
+                                # виртуальном SL. Раньше цикл просто обрывался.
+                                if _continue_chain:
+                                    chain_step = int(getattr(pos, "reverse_chain_step", 0) or 0)
+                                    chain_max = int(getattr(cfg, "reverse_chain_max", 10) or 0)
+                                    if chain_max <= 0 or chain_step < chain_max:
+                                        try:
+                                            cycle_net, _, _ = await tracker.cycle_realized_net()
+                                            if cycle_net is None:
+                                                cycle_net = float(pnl or 0.0)
+                                            # биржа уже в флэте → N=0, вся сумма цикла
+                                            # в net_realized; нога = S_total
+                                            new_dir = ("LONG" if pos.direction == "SHORT"
+                                                       else "SHORT")
+                                            rev = await order_mgr.open_reverse_position(
+                                                # N=0 → chain method picks opposite
+                                                # of original_direction = new_dir
+                                                original_direction=pos.direction,
+                                                original_entry=pos.entry_price,
+                                                original_qty=pos.remaining_qty,
+                                                sl_price=0.0,
+                                                mode=pos_mode,
+                                                net_position=0.0,
+                                                net_realized=float(cycle_net),
+                                                step=chain_step,
+                                                unrealized=0.0,
+                                                position_entry=pos.entry_price,
+                                            )
+                                            if rev:
+                                                rev_entry, rev_qty, rev_tp = rev
+                                                if rev_qty > 0:
+                                                    rev_sig = Signal(
+                                                        direction=new_dir,
+                                                        entry_price=rev_entry,
+                                                        sl_price=0.0,
+                                                        tp1_price=rev_tp,
+                                                        tp2_price=rev_tp,
+                                                        timestamp=pd.Timestamp.now(),
+                                                        preset=pos.preset or "reverse",
+                                                    )
+                                                    tracker.open(
+                                                        rev_sig, rev_qty, is_reverse=True,
+                                                        reversed_from_pnl=float(cycle_net),
+                                                        reversed_from_direction=(
+                                                            getattr(pos, "reversed_from_direction", "")
+                                                            or pos.direction
+                                                        ),
+                                                        reversed_from_qty=pos.remaining_qty,
+                                                        reversed_from_entry=pos.entry_price,
+                                                        reverse_chain_step=chain_step + 1,
+                                                    )
+                                                    tracker._trade_id = orig_trade_id
+                                                    await tracker.update_open_trade(
+                                                        new_dir, rev_entry, rev_qty
+                                                    )
+                                                    tracker._save_state()
+                                                    log.info(
+                                                        f"[REVERSE] backstop → next leg opened | "
+                                                        f"step={chain_step + 1}/{chain_max} "
+                                                        f"{new_dir} entry={rev_entry:.6f} "
+                                                        f"qty={rev_qty:.6f} tp={rev_tp:.6f}"
+                                                    )
+                                                    events.info(
+                                                        f"REVERSE_CHAIN_OPEN | step={chain_step + 1} "
+                                                        f"{cfg.symbol} {new_dir} (after backstop)"
+                                                    )
+                                                else:
+                                                    log.warning(
+                                                        "[REVERSE] backstop → nothing to hedge "
+                                                        "for next leg"
+                                                    )
+                                            else:
+                                                log.warning(
+                                                    "[REVERSE] backstop → next leg sizing failed"
+                                                )
+                                        except Exception as e:
+                                            log.error(
+                                                f"[REVERSE] backstop → next leg error: {e}",
+                                                exc_info=True,
+                                            )
+                                    else:
+                                        log.warning(
+                                            f"[REVERSE] backstop → chain limit reached "
+                                            f"(step={chain_step}/{chain_max})"
+                                        )
                                 # Fallback: биржа флэт, но строка trades могла
                                 # остаться открытой (apply_hit_async не закрыл её).
                                 # Метод идемпотентен: уже закрытую строку не трогает.
-                                await tracker.close_open_trade_from_exchange(
-                                    exit_reason="exchange_closed"
-                                )
+                                if not _continue_chain:
+                                    await tracker.close_open_trade_from_exchange(
+                                        exit_reason="exchange_closed"
+                                    )
                             else:
                                 # Закрыта частично (между 0% и 50% от того, что бот
                                 # считал открытым) — скорректируем remaining_qty в
