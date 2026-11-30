@@ -1609,6 +1609,42 @@ async def _check_reverse_cum_loss(
     return True
 
 
+async def _backstop_chain_cum_cap(
+    cfg, order_mgr: OrderManager, tracker: PositionTracker, log, cycle_net: float
+) -> bool:
+    """fee_addon_x2 / backstop: True, если cumulative loss cap не даёт открыть
+    следующую ногу после биржевого backstop.
+
+    Та же логика, что в виртуальной SL-ветке, но `fresh=True` и уже посчитанный
+    `cycle_net`: порог = `chain_loss_cap_usd` для chain_mode="fee_addon_x2"
+    (работает даже при глобальном pct=0), иначе ref*pct/100. Глубина цепочки
+    (chain_max_steps) проверяется отдельно вызывающим.
+    """
+    try:
+        _CUM_CAP.pct = _resolve_cum_loss_pct()
+        if chain_mode_x2(cfg):
+            _CUM_CAP.usd_cap = float(getattr(cfg, "chain_loss_cap_usd", 0.0) or 0.0)
+        else:
+            _CUM_CAP.usd_cap = 0.0
+        if not _CUM_CAP.enabled:
+            return False
+        snap = await _CUM_CAP.evaluate(
+            cfg.symbol, order_mgr, tracker, log,
+            fresh=True, net_realized=float(cycle_net or 0.0), unrealized=0.0,
+        )
+        hit = bool(snap is not None and snap.hit)
+        if hit:
+            log.error(
+                f"[REVERSE] backstop → cumulative loss cap before open | symbol={cfg.symbol} "
+                f"{snap.describe()} step={int(getattr(tracker.position, 'reverse_chain_step', 0) or 0) if tracker.position else 0} "
+                f"— next leg NOT opened"
+            )
+        return hit
+    except Exception as e:  # noqa: BLE001
+        log.debug(f"[CUM_CAP] backstop cap check failed: {e}")
+        return False
+
+
 async def _cap_after_unclosed_sl(
     hit, symbol: str, order_mgr: OrderManager, tracker: PositionTracker, log
 ) -> bool:
@@ -3926,7 +3962,15 @@ async def _run_live_or_paper(
                                             # в net_realized; нога = S_total
                                             new_dir = ("LONG" if pos.direction == "SHORT"
                                                        else "SHORT")
-                                            rev = await order_mgr.open_reverse_position(
+                                            # Cumulative loss cap ПЕРЕД новой ногой:
+                                            # при chain_mode="fee_addon_x2" порог =
+                                            # chain_loss_cap_usd (как в виртуальной SL).
+                                            # Глубина уже проверена chain_max_steps выше.
+                                            rev = None
+                                            if not await _backstop_chain_cum_cap(
+                                                cfg, order_mgr, tracker, log, cycle_net
+                                            ):
+                                                rev = await order_mgr.open_reverse_position(
                                                 # N=0 → chain method picks opposite
                                                 # of original_direction = new_dir
                                                 original_direction=pos.direction,

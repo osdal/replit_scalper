@@ -322,3 +322,64 @@ def test_global_pct_still_works_without_usd_cap():
     assert snap is not None
     assert snap.threshold == pytest.approx(2.0)   # 5% от 40
     assert snap.hit is True
+
+
+# --------------------------------------------------------------------------
+# backstop -> next leg: chain_max_steps (глубина 5) + chain_loss_cap_usd
+# --------------------------------------------------------------------------
+def test_backstop_chain_respects_chain_max_steps():
+    # chain_max_steps для fee_addon_x2 = chain_max_depth - 1 = 4 (шаги 0..4, 5 ног).
+    cfg = make_cfg(chain_max_depth=5, reverse_chain_max=99)
+    assert chain_max_steps(cfg) == 4
+    # в backstop `if chain_max <= 0 or chain_step < chain_max`:
+    #   step=3 → 3<4 открываем 4-ю reverse-ногу; step=4 → 4<4 False, 6-я нога нет.
+    chain_max = chain_max_steps(cfg)
+    assert (chain_max <= 0 or 3 < chain_max) is True
+    assert (chain_max <= 0 or 4 < chain_max) is False
+    # reverse_chain_max игнорируется в x2
+    assert chain_max_steps(make_cfg(chain_max_depth=5, reverse_chain_max=10)) == 4
+
+
+def test_backstop_chain_respects_chain_loss_cap_usd(monkeypatch):
+    import main as bot_main
+
+    cfg = make_cfg(chain_mode="fee_addon_x2", chain_max_depth=5,
+                   chain_loss_cap_usd=1.5, reverse_chain_max=99)
+    om = make_om(cfg)
+    tracker = SimpleNamespace(position=SimpleNamespace(is_reverse=True,
+                                                       reverse_chain_step=1))
+    monkeypatch.setattr(bot_main, "_resolve_cum_loss_pct", lambda: 0.0)
+
+    calls = {}
+
+    class _Snap:
+        hit = True
+        def describe(self): return "cum_loss=1.6 threshold=1.5"
+
+    async def fake_evaluate(symbol, order_mgr, trk, log, *, fresh, net_realized, unrealized):
+        calls.update(symbol=symbol, fresh=fresh, net_realized=net_realized,
+                     unrealized=unrealized, usd_cap=bot_main._CUM_CAP.usd_cap)
+        return _Snap()
+
+    monkeypatch.setattr(bot_main._CUM_CAP, "evaluate", fake_evaluate)
+
+    blocked = run(bot_main._backstop_chain_cum_cap(cfg, om, tracker, LOG, -1.6))
+    assert blocked is True                       # cap достигнут → next leg NOT opened
+    assert calls["symbol"] == "TESTUSDT"
+    assert calls["fresh"] is True
+    assert calls["net_realized"] == pytest.approx(-1.6)
+    assert calls["unrealized"] == 0.0
+    assert calls["usd_cap"] == pytest.approx(1.5)   # chain_loss_cap_usd для x2
+    assert bot_main._CUM_CAP.usd_cap == pytest.approx(1.5)
+
+
+def test_backstop_chain_loss_cap_disabled_when_zero(monkeypatch):
+    import main as bot_main
+
+    cfg = make_cfg(chain_mode="fee_addon_x2", chain_loss_cap_usd=0.0)
+    om = make_om(cfg)
+    monkeypatch.setattr(bot_main, "_resolve_cum_loss_pct", lambda: 0.0)
+    # pct=0 + usd_cap=0 → CumLossCap.enabled False → не блокирует
+    assert run(bot_main._backstop_chain_cum_cap(
+        cfg, om, SimpleNamespace(position=None), LOG, -999.0)) is False
+    assert bot_main._CUM_CAP.usd_cap == 0.0

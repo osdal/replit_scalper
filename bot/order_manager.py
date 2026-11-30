@@ -1760,6 +1760,18 @@ class OrderManager:
         if sizing is None:
             return None
         T, S_total, q, f_in, f_out, p, w = sizing
+        if is_x2:
+            # [CHAIN_X2] по каждой ноге: шаг, позиция, ордер, TP%, убыток цикла.
+            _loss = max(0.0, -(nr + U_eff))
+            _pos_units = abs(S_total)
+            _order_units = abs(q)
+            self.log.info(
+                f"[CHAIN_X2] symbol={self.cfg.symbol} step={step} dir={new_dir} "
+                f"pos_units={_pos_units:.6f} pos_usd={_pos_units * P:.2f} "
+                f"order_units={_order_units:.6f} order_usd={_order_units * P:.2f} signed_q={q:.6f} "
+                f"tp_pct={w * 100.0:.4f} T={T:.8f} P={P:.8f} "
+                f"cycle_loss_usd={_loss:.6f} net_realized={nr:.6f} U_eff={U_eff:.6f}"
+            )
         # Итоговая цель TP. Если после фактического филла делается top-up до
         # требуемого нетто — цель пересчитывается от ФАКТИЧЕСКОГО входа (T2),
         # иначе остаётся плановая T от триггера P. Раньше T2 терялся и TP
