@@ -1843,7 +1843,13 @@ class PositionTracker:
                 realized = 0.0
             total = round(realized + float(real_pnl or 0), 4)
             if self._trade_id:
-                await self.reporter.patch_trade(self._trade_id, {"pnl": total})
+                # pnl и cycle_pnl у открытой сделки = итог ВСЕГО цикла:
+                # уже реализованные ноги + текущий PnL живой позиции.
+                # Дашборд показывает это в колонке Cycle — по ней и решаем,
+                # закрывать ли зависшую позицию вручную.
+                await self.reporter.patch_trade(
+                    self._trade_id, {"pnl": total, "cycle_pnl": total}
+                )
                 self.log.debug(
                     f"[PNL_SYNC] Updated open PnL to {total:.4f} "
                     f"(realized={realized:.4f} unrealized={float(real_pnl or 0):.4f})"

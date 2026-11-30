@@ -731,7 +731,7 @@ function TradesTable({ trades }: { trades: Trade[] }) {
                 <TableCell className={`font-mono text-sm ${legPnl == null ? "text-zinc-600" : legPnl >= 0 ? "text-green-400" : "text-red-400"}`} title="PnL последней ноги цикла">
                   {legPnl == null ? "—" : `${legPnl >= 0 ? "+" : ""}${fmt(legPnl, 4)}`}
                 </TableCell>
-                <TableCell className={`font-mono text-sm ${cyclePnl == null ? "text-zinc-600" : cyclePnl >= 0 ? "text-green-400" : "text-red-400"}`} title="Итог цикла (все ноги, net)">
+                <TableCell className={`font-mono text-sm ${cyclePnl == null ? "text-zinc-600" : cyclePnl >= 0 ? "text-green-400" : "text-red-400"}`} title="Итог цикла на текущий момент: реализованные ноги + текущий PnL живой позиции. По этой цифре решаем, закрывать ли зависшую позицию вручную.">
                   {cyclePnl == null ? "—" : `${cyclePnl >= 0 ? "+" : ""}${fmt(cyclePnl, 4)}`}
                 </TableCell>
                 <TableCell className="text-zinc-400 text-xs" title="Число ног в цикле">
