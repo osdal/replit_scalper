@@ -116,6 +116,15 @@ class Config:
                                            # w = reverse_breakeven_pct + reverse_fee_buffer_pct.
                                            # Комиссии теперь учитываются явно (taker_fee_pct) в unified
                                            # сайзинге, поэтому по умолчанию 0.0.
+    # --- Экспериментальный режим цепочки (per-symbol, по умолчанию выкл) ------
+    chain_mode: str = "off"               # "off" | "fee_addon_x2". "fee_addon_x2": позиция k+1 =
+                                           # 2 x |S_total_k| (кап max_position_notional_usd), TP = комиссии +
+                                           # addon на нотионал ПОЗИЦИИ + накопленный убыток цикла, SL = sl_pct.
+    chain_max_depth: int = 5              # fee_addon_x2: макс. ГЛУБИНА цепочки (ног). 5 → шаги 0..4.
+    chain_loss_cap_usd: float = 0.0       # fee_addon_x2: лимит убытка цикла в USD на символ (вместо
+                                           # процента кошелька). 0 = использовать глобальный %-лимит.
+    chain_addon_per_10usd: float = 0.02   # fee_addon_x2: addon USD на каждые $10 нотионала ПОЗИЦИИ
+                                           # (0.02 → 0.2% позиции).
     atr_tp_multiplier: float = 2.0         # RR для ATR-стопов: TP = atr_tp_multiplier * SL (2.0 = RR 2:1)
     atr_tp_multiplier_long: Optional[float] = None  # Переопределение RR для LONG (None = atr_tp_multiplier)
     atr_tp_multiplier_short: Optional[float] = None  # Переопределение RR для SHORT (None = atr_tp_multiplier)
@@ -151,6 +160,10 @@ class Config:
             raise ValueError("htf_ema_fast must be less than htf_ema_slow")
         if self.enabled_presets is None:
             self.enabled_presets = ["ema_cross_long", "ema_cross_short"]
+        # fee_addon_x2: TP первой ноги всегда закрывает 100% позиции — частичный
+        # TP ломает расчёт удвоения/цели следующей ноги.
+        if str(getattr(self, "chain_mode", "off") or "off").strip().lower() == "fee_addon_x2":
+            self.tp1_close_pct = 100.0
 
 
 def load_config(path: str = "config.yaml") -> Config:
@@ -213,6 +226,7 @@ HOT_RELOAD_FIELDS = frozenset({
     "reverse_chain_max", "reverse_breakeven_pct", "reverse_sl_pct",
     "reverse_profit_pct", "reverse_fee_buffer_pct", "reverse_cum_loss_pct",
     "reverse_cum_ref_deposit_usd", "taker_fee_pct", "maker_fee_pct",
+    "chain_mode", "chain_max_depth", "chain_loss_cap_usd", "chain_addon_per_10usd",
     "exchange_sl_backstop_enabled", "exchange_sl_backstop_pct",
     # LLM-фильтр (влияет только на новые сигналы).
     "llm_enabled", "llm_mock", "llm_confidence_threshold", "llm_calls_per_min",
@@ -309,6 +323,24 @@ def _reverse_step_doubling() -> bool:
     return os.getenv("REVERSE_STEP_DOUBLING", "false").strip().lower() == "true"
 
 
+def chain_mode_x2(cfg: "Config") -> bool:
+    """True, если для символа включён экспериментальный chain_mode="fee_addon_x2"."""
+    return str(getattr(cfg, "chain_mode", "off") or "off").strip().lower() == "fee_addon_x2"
+
+
+def chain_max_steps(cfg: "Config") -> int:
+    """Лимит ШАГОВ reverse-цепочки (0 = без лимита).
+
+    fee_addon_x2 задаёт глубину в ногах (chain_max_depth): depth = step + 1,
+    поэтому максимум шагов = depth - 1. Остальные символы используют
+    reverse_chain_max как раньше.
+    """
+    if chain_mode_x2(cfg):
+        depth = int(getattr(cfg, "chain_max_depth", 5) or 0)
+        return 0 if depth <= 0 else max(0, depth - 1)
+    return int(getattr(cfg, "reverse_chain_max", 10) or 0)
+
+
 def reverse_w_pct_for_step(cfg: "Config", step: int) -> float:
     """Цель обратной ноги в % (breakeven target).
 
@@ -326,9 +358,12 @@ def reverse_w_pct_for_step(cfg: "Config", step: int) -> float:
 def reverse_sl_pct_for_step(cfg: "Config", step: int) -> float:
     """Виртуальный SL обратной ноги в % .
 
+    fee_addon_x2: SL первой и всех разворотных ног = cfg.sl_pct (0.5%).
     При REVERSE_STEP_DOUBLING (testnet, вариант B): SL = цель + 0.3, чтобы TP
     оставался достижимым (P(TP) ~ 50%+). Иначе — обычный cfg.reverse_sl_pct.
     """
+    if chain_mode_x2(cfg):
+        return float(getattr(cfg, "sl_pct", 0.5) or 0.0)
     if not _reverse_step_doubling():
         return float(getattr(cfg, "reverse_sl_pct", 1.0) or 0.0)
     return reverse_w_pct_for_step(cfg, step) + 0.3

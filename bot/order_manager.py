@@ -17,7 +17,13 @@ from binance.enums import (
     TIME_IN_FORCE_GTC,
 )
 
-from config import Config, reload_config_if_changed, reverse_w_pct_for_step
+from config import (
+    Config,
+    chain_max_steps,
+    chain_mode_x2,
+    reload_config_if_changed,
+    reverse_w_pct_for_step,
+)
 from rate_limit import is_ban_error, is_rate_limit_error, reset_ban_state, wait_for_ban
 from strategy import Signal
 
@@ -1077,7 +1083,8 @@ class OrderManager:
         tp1_price: float,
         tp2_price: float,
     ) -> None:
-        tp1_qty = await self._adjust_qty(total_qty * self.cfg.tp1_close_pct / 100, mode="live")
+        tp1_close_pct = 100.0 if chain_mode_x2(self.cfg) else self.cfg.tp1_close_pct
+        tp1_qty = await self._adjust_qty(total_qty * tp1_close_pct / 100, mode="live")
         tp2_qty = await self._adjust_qty(total_qty - tp1_qty, mode="live")
         self.log.info(f"[ORDER] Placing all orders | sl_qty={total_qty} tp1_qty={tp1_qty} tp2_qty={tp2_qty}")
 
@@ -1097,10 +1104,10 @@ class OrderManager:
         await self._place_sl(direction, sl_price, qty=total_qty)
         try:
             await self._place_tp_limit(direction, tp1_price, tp1_qty)
-            if tp2_qty <= 0 or self.cfg.tp1_close_pct >= 100:
+            if tp2_qty <= 0 or tp1_close_pct >= 100:
                 # TP1 закрывает весь объём — TP2 не нужен, не спамим warning'ами.
                 self.log.debug(
-                    f"[ORDER] TP2 skipped | tp1_close_pct={self.cfg.tp1_close_pct} tp2_qty={tp2_qty}"
+                    f"[ORDER] TP2 skipped | tp1_close_pct={tp1_close_pct} tp2_qty={tp2_qty}"
                 )
             else:
                 await self._place_tp_limit(direction, tp2_price, tp2_qty)
@@ -1273,6 +1280,55 @@ class OrderManager:
         q = S_total - N
         return T, S_total, q, f_in, f_out, p, w
 
+    def _chain_x2_sizing(
+        self, P: float, N: float, net_realized: float, U_eff: float,
+        new_dir: str,
+    ) -> Optional[Tuple[float, float, float, float, float, float, float]]:
+        """fee_addon_x2: позиция k+1 = 2 x |S_total_k| (кап max_position_notional_usd).
+
+        Удваивается НЕ ордер, а итоговая ПОЗИЦИЯ после разворота:
+            |S_total_{k+1}| = min(2 x |S_total_k|, max_position_notional_usd)
+            q = S_total_{k+1} - N   (по модулю = |S_total_{k+1}| + |N|)
+        TP на удерживаемом нетте S_total покрывает:
+            L = max(0, -(net_realized + U_eff))   — накопленный убыток цикла
+            fees = taker*|q|*P + maker*|S_total|*P — вход (taker) + TP-выход (maker)
+            addon = (chain_addon_per_10usd/10) * |S_total|*P — 0.02 → 0.2% позиции
+            w = (L + fees + addon) / (|S_total|*P)
+        Возвращает тот же кортеж, что `_reverse_sizing`.
+        """
+        try:
+            P = float(P); N = float(N)
+            nr = float(net_realized or 0.0); U = float(U_eff or 0.0)
+        except (TypeError, ValueError):
+            return None
+        if P <= 0 or abs(N) <= 0:
+            return None
+        cap = float(getattr(self.cfg, "max_position_notional_usd", 0.0) or 0.0)
+        taker = float(getattr(self.cfg, "taker_fee_pct", 0.05) or 0.0) / 100.0
+        maker = float(getattr(self.cfg, "maker_fee_pct", 0.02) or 0.0) / 100.0
+        addon_per = float(getattr(self.cfg, "chain_addon_per_10usd", 0.02) or 0.0)
+
+        cur_notional = abs(N) * P
+        pos_notional = 2.0 * cur_notional
+        if cap > 0:
+            pos_notional = min(pos_notional, cap)
+        if pos_notional <= 0:
+            return None
+        pos_units = pos_notional / P
+        S_total = pos_units if new_dir == "LONG" else -pos_units
+        q = S_total - N
+        order_notional = abs(q) * P
+        if order_notional <= 0:
+            return None
+        net_notional = abs(S_total) * P
+
+        loss = max(0.0, -(nr + U))
+        fees_usd = taker * order_notional + maker * net_notional
+        addon_usd = (addon_per / 10.0) * net_notional
+        w = (loss + fees_usd + addon_usd) / net_notional
+        T = P * (1.0 + w) if new_dir == "LONG" else P * (1.0 - w)
+        return T, S_total, q, taker, maker, 0.0, w
+
     async def open_reverse_position(
         self,
         original_direction: str,
@@ -1346,7 +1402,7 @@ class OrderManager:
         if net_position is not None and net_realized is not None:
             if step is not None:
                 try:
-                    max_steps = int(getattr(self.cfg, "reverse_chain_max", 10) or 0)
+                    max_steps = chain_max_steps(self.cfg)
                 except (TypeError, ValueError):
                     max_steps = 0
                 # max_steps <= 0 = без лимита шагов (добавляем ногу сколько нужно).
@@ -1692,12 +1748,30 @@ class OrderManager:
             U_eff = U
         # Ступенчатая цель по шагу цепочки (вариант B): 0.5, 0.5, 1, 2, 4, 8 % …
         w_step = reverse_w_pct_for_step(self.cfg, step)
+        # fee_addon_x2: удваивается ПОЗИЦИЯ, поэтому достаточно текущего нетто N
+        # (|S_total_k| = |N|); отдельная память о размере прошлой ноги не нужна.
+        is_x2 = chain_mode_x2(self.cfg)
         # Единый fee/profit-aware сайзинг: используется и для 1-го reverse, и для
         # шагов цепочки. None → сайзинг невозможен (denominator/|S_total| <= 0).
-        sizing = self._reverse_sizing(P, N, nr, U_eff, new_dir, w_pct=w_step)
+        if is_x2:
+            sizing = self._chain_x2_sizing(P, N, nr, U_eff, new_dir)
+        else:
+            sizing = self._reverse_sizing(P, N, nr, U_eff, new_dir, w_pct=w_step)
         if sizing is None:
             return None
         T, S_total, q, f_in, f_out, p, w = sizing
+        if is_x2:
+            # [CHAIN_X2] по каждой ноге: шаг, позиция, ордер, TP%, убыток цикла.
+            _loss = max(0.0, -(nr + U_eff))
+            _pos_units = abs(S_total)
+            _order_units = abs(q)
+            self.log.info(
+                f"[CHAIN_X2] symbol={self.cfg.symbol} step={step} dir={new_dir} "
+                f"pos_units={_pos_units:.6f} pos_usd={_pos_units * P:.2f} "
+                f"order_units={_order_units:.6f} order_usd={_order_units * P:.2f} signed_q={q:.6f} "
+                f"tp_pct={w * 100.0:.4f} T={T:.8f} P={P:.8f} "
+                f"cycle_loss_usd={_loss:.6f} net_realized={nr:.6f} U_eff={U_eff:.6f}"
+            )
         # Итоговая цель TP. Если после фактического филла делается top-up до
         # требуемого нетто — цель пересчитывается от ФАКТИЧЕСКОГО входа (T2),
         # иначе остаётся плановая T от триггера P. Раньше T2 терялся и TP
@@ -1940,7 +2014,9 @@ class OrderManager:
         # достигнутого (проскальзывание между триггером и филлом), добавляем
         # недостающий объём — чтобы TP хеджа покрывал убыток первой ноги.
         # Ограничения: live, не кламплено, в пределах maxQty и потолка нотионала.
-        if mode == "live" and not capped:
+        # fee_addon_x2: размер ноги детерминирован (2 x предыдущая), добор до
+        # «безубыточного» нетто здесь не нужен — пропускаем.
+        if mode == "live" and not capped and not is_x2:
             try:
                 _Uf = N * (entry_price - A) if A > 0 else U
                 resize2 = self._reverse_sizing(entry_price, N, nr, _Uf, new_dir, w_pct=w_step)
@@ -1993,7 +2069,12 @@ class OrderManager:
             # и закроет хедж по цене входа (цикл не выйдет в безубыток). Поэтому
             # пересчитываем цель от ФАКТИЧЕСКОГО входа.
             U_at_fill = N * (entry_price - A) if A > 0 else U
-            resized = self._reverse_sizing(entry_price, N, nr, U_at_fill, new_dir, w_pct=w_step)
+            if is_x2:
+                resized = self._chain_x2_sizing(
+                    entry_price, N, nr, U_at_fill, new_dir
+                )
+            else:
+                resized = self._reverse_sizing(entry_price, N, nr, U_at_fill, new_dir, w_pct=w_step)
             if resized is not None:
                 T_recalc = await self._adjust_price(resized[0], mode=mode)
                 if _tp_correct(T_recalc):
@@ -2386,7 +2467,7 @@ class OrderManager:
             )
             return None
 
-        tp1_close_pct = 100 if is_recovery else self.cfg.tp1_close_pct
+        tp1_close_pct = 100.0 if (is_recovery or chain_mode_x2(self.cfg)) else self.cfg.tp1_close_pct
 
         if mode == "live":
             await self._set_leverage()

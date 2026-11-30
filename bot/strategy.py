@@ -6,7 +6,7 @@ import time
 
 import pandas as pd
 
-from config import Config
+from config import Config, chain_mode_x2
 
 # TEMP DEBUG: aggregate signal-filter diagnostics, flush a compact summary
 # periodically so logs/sigdebug.log stays small (no per-candle spam).
@@ -283,6 +283,19 @@ def _make_signal(df: pd.DataFrame, cfg: Config, direction: str, preset: str,
             dynamic_tp2 = tp2_mult * dynamic_sl
         else:
             dynamic_tp2 = dynamic_tp
+    if chain_mode_x2(cfg):
+        # fee_addon_x2: SL ПЕРВОЙ ноги фиксирован sl_pct (0.5%), а не ATR.
+        # TP первой ноги — не ATR/пресет, а ровно издержки + addon:
+        #   taker вход + maker TP + (chain_addon_per_10usd / 10) x нотионал.
+        # В процентах: taker_fee_pct + maker_fee_pct + chain_addon_per_10usd*10
+        # (0.05 + 0.02 + 0.02*10 = 0.27%). TP1 закрывает 100% (см. Config).
+        dynamic_sl = float(getattr(cfg, "sl_pct", 0.5) or 0.5)
+        fee_addon_pct = (
+            float(getattr(cfg, "taker_fee_pct", 0.05) or 0.0)
+            + float(getattr(cfg, "maker_fee_pct", 0.02) or 0.0)
+            + float(getattr(cfg, "chain_addon_per_10usd", 0.02) or 0.0) * 10.0
+        )
+        dynamic_tp = dynamic_tp2 = fee_addon_pct
     sl_dist = entry * dynamic_sl / 100
     tp_dist = entry * dynamic_tp / 100
     tp2_dist = entry * dynamic_tp2 / 100
