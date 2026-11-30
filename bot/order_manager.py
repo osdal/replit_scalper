@@ -1854,59 +1854,15 @@ class OrderManager:
                 # считать «не открывшейся» и закрывать первую по SL. Caller
                 # (main._defer_reverse_sl_for_rate_limit) отложит решение до
                 # снятия бана. Иначе часовой бан срывает хедж и даёт SL-убыток.
-                if getattr(e, "code", 0) == -4400:
-                    # One-way mode: Binance запрещает одним ордером перевернуть
-                    # позицию — требует сначала reduceOnly-закрытие, затем новый
-                    # вход. Раньше это давало SL-убыток вместо reverse-ноги.
-                    self.log.warning(
-                        f"[REVERSE] -4400 flip rejected for {self.cfg.symbol} — "
-                        f"closing existing position first, then opening new leg"
-                    )
-                    _audit("quant_rule_4400", symbol=self.cfg.symbol, side=side, qty=qty)
-                    try:
-                        await self.close_position_market(original_direction, mode=mode)
-                        self._invalidate_caches()
-                        await asyncio.sleep(0.5)
-                        # После закрытия нетто = 0, поэтому нога = S_total
-                        flip_qty = await self._adjust_qty(abs(S_total), mode=mode)
-                        if flip_qty > 0:
-                            flip_side = _direction_to_side(
-                                "LONG" if S_total > 0 else "SHORT"
-                            )
-                            filled, vwap, chunks = await self._place_market_split(
-                                flip_side, flip_qty, mode, fallback_price=P
-                            )
-                            if filled > 0:
-                                self.log.info(
-                                    f"[REVERSE] -4400 fallback opened new leg | "
-                                    f"side={flip_side} qty={filled:.6f} vwap={vwap:.6f}"
-                                )
-                                entry_price = vwap if vwap and vwap > 0 else entry_price
-                                signed_qty = filled if S_total > 0 else -filled
-                                qty = filled
-                                capped = True
-                                N = 0.0  # old position closed with reduceOnly
-                                actual_net = signed_qty
-                            else:
-                                self.log.warning(
-                                    "[REVERSE] -4400 fallback: no fill for new leg"
-                                )
-                                return None
-                        else:
-                            self.log.warning(
-                                "[REVERSE] -4400 fallback: flip_qty<=0"
-                            )
-                            return None
-                    except Exception as fe:
-                        self.log.error(
-                            f"[REVERSE] -4400 fallback failed | {fe}", exc_info=True
+                if is_ban_error(e) or is_rate_limit_error(e):
+                    self.last_reverse_skip_reason = "rate_limit"
+                    if getattr(e, "code", 0) == -4400:
+                        self.log.warning(
+                            f"[RATE_LIMIT] -4400 quantitative rule for {self.cfg.symbol} "
+                            f"— reverse deferred (only reduceOnly allowed)"
                         )
-                        return None
-                else:
-                    if is_ban_error(e) or is_rate_limit_error(e):
-                        self.last_reverse_skip_reason = "rate_limit"
-                if getattr(e, "code", 0) != -4400:
-                    return None
+                        _audit("quant_rule_4400", symbol=self.cfg.symbol, side=side, qty=qty)
+                return None
             # Вход изменил позицию/баланс — кэши невалидны.
             self._invalidate_caches()
             if vwap and vwap > 0:
