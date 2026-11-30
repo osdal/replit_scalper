@@ -18,7 +18,12 @@ from binance.exceptions import BinanceAPIException
 from dotenv import load_dotenv
 
 
-from config import load_config, reload_config_if_changed
+from config import (
+    chain_max_steps,
+    chain_mode_x2,
+    load_config,
+    reload_config_if_changed,
+)
 from logger import get_logger, get_events_logger
 from market_data import (
     PRICE_WS_MAX_AGE_SEC,
@@ -1582,6 +1587,13 @@ async def _check_reverse_cum_loss(
     # Лимит убытка позиции — глобальный, читаем из файла (кэш 5с): изменение
     # из дашборда применяется без рестарта бота.
     _CUM_CAP.pct = _resolve_cum_loss_pct()
+    # fee_addon_x2: лимит убытка цикла в USD на символ вместо % кошелька.
+    # Порог в USD работает даже при глобальном pct=0.
+    _cfg = getattr(order_mgr, "cfg", None)
+    if _cfg is not None and chain_mode_x2(_cfg):
+        _CUM_CAP.usd_cap = float(getattr(_cfg, "chain_loss_cap_usd", 0.0) or 0.0)
+    else:
+        _CUM_CAP.usd_cap = 0.0
     if not _CUM_CAP.enabled:
         return False
     pos = tracker.position
@@ -2844,7 +2856,7 @@ async def _run_live_or_paper(
             # ногу реверса вместо окончательного закрытия цикла.
             if pos.is_reverse and pnl < 0:
                 chain_step = int(getattr(pos, "reverse_chain_step", 0) or 0)
-                chain_max = int(getattr(cfg, "reverse_chain_max", 10) or 0)
+                chain_max = chain_max_steps(cfg)
                 if chain_max > 0 and chain_step < chain_max:
                     log.info(
                         f"[REVERSE] TP1 hit on reverse leg but total PnL {pnl:+.4f} < 0, "
@@ -3110,7 +3122,7 @@ async def _run_live_or_paper(
                 # накопленную книгу + уже реализованный PnL цикла в ноль.
                 preset_before = getattr(pos, 'preset', None)
                 chain_step = int(getattr(pos, "reverse_chain_step", 0) or 0)
-                chain_max = int(getattr(cfg, "reverse_chain_max", 10) or 0)
+                chain_max = chain_max_steps(cfg)
                 # Снимаем защитные ордера текущей обратной ноги.
                 try:
                     await order_mgr.cancel_all_tp_sl(pos.direction, mode=pos_mode)
@@ -3904,7 +3916,7 @@ async def _run_live_or_paper(
                                 # виртуальном SL. Раньше цикл просто обрывался.
                                 if _continue_chain:
                                     chain_step = int(getattr(pos, "reverse_chain_step", 0) or 0)
-                                    chain_max = int(getattr(cfg, "reverse_chain_max", 10) or 0)
+                                    chain_max = chain_max_steps(cfg)
                                     if chain_max <= 0 or chain_step < chain_max:
                                         try:
                                             cycle_net, _, _ = await tracker.cycle_realized_net()

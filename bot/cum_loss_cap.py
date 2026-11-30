@@ -47,6 +47,9 @@ class CapSnapshot:
     # (EXPIRED_HARD_CLOSE_HOURS), т.е. цикл закрывается принудительно даже
     # в минусе, а не потому что достигнут минимальный плюс/cum-loss cap.
     deadline: bool = False
+    # fee_addon_x2: порог задан в USD на символ (chain_loss_cap_usd), а не в
+    # % от депозита. 0 = порог считается как ref*pct/100.
+    usd_cap: float = 0.0
 
     @property
     def total_pnl(self) -> float:
@@ -62,9 +65,13 @@ class CapSnapshot:
         return self.threshold > 0 and self.cum_loss + EPS >= self.threshold
 
     def describe(self) -> str:
+        if self.usd_cap > 0:
+            basis = f"${self.usd_cap:.2f} per-symbol"
+        else:
+            basis = f"{self.pct}% of {self.ref:.2f}"
         return (
             f"cum_loss={self.cum_loss:.4f} threshold={self.threshold:.4f} "
-            f"({self.pct}% of {self.ref:.2f}) "
+            f"({basis}) "
             f"realized={self.realized_pnl:+.4f} unrealized={self.unrealized_pnl:+.4f}"
         )
 
@@ -80,9 +87,11 @@ class CumLossCap:
         realized_ttl_jitter: float = 0.0,
         realized_stale_max_sec: float = 900.0,
         warn_interval_sec: float = 60.0,
+        usd_cap: float = 0.0,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.pct = float(pct or 0.0)
+        self.usd_cap = float(usd_cap or 0.0)
         self.fixed_ref_usd = float(fixed_ref_usd or 0.0)
         floor = MIN_INTERVAL_SEC if min_interval_sec is None else float(min_interval_sec)
         self.interval_sec = max(float(interval_sec), floor)
@@ -105,7 +114,7 @@ class CumLossCap:
 
     @property
     def enabled(self) -> bool:
-        return self.pct > 0
+        return self.pct > 0 or self.usd_cap > 0
 
     def reset(self, symbol: str) -> None:
         """Полный сброс состояния цикла для символа (после полного флэта цепочки)."""
@@ -277,7 +286,9 @@ class CumLossCap:
             unrealized_pnl=unrealized,
             ref=ref,
             pct=self.pct,
-            threshold=ref * self.pct / 100.0,
+            threshold=(self.usd_cap if self.usd_cap > 0
+                       else ref * self.pct / 100.0),
+            usd_cap=self.usd_cap,
         )
 
     async def should_close(
