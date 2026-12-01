@@ -47,8 +47,15 @@ HEARTBEAT_WARN_SEC = 120.0
 HEARTBEAT_CRIT_SEC = 300.0
 CHAIN_DEPTH_WARN = 5
 CHAIN_DEPTH_CRIT = 6
-CHAIN_DEBT_WARN_USD = -1.0
-CHAIN_DEBT_CRIT_USD = -2.0
+# Долг одной цепочки — в % от кошелька (а не фиксированные $).
+CHAIN_DEBT_WARN_PCT = float(os.getenv("OPS_CHAIN_DEBT_WARN_PCT", "3"))
+CHAIN_DEBT_CRIT_PCT = float(os.getenv("OPS_CHAIN_DEBT_CRIT_PCT", "6"))
+# Фолбэк, если кошелёк неизвестен/нулевой: старые абсолютные пороги.
+CHAIN_DEBT_WARN_USD = float(os.getenv("OPS_CHAIN_DEBT_WARN_USD", "-1"))
+CHAIN_DEBT_CRIT_USD = float(os.getenv("OPS_CHAIN_DEBT_CRIT_USD", "-2"))
+# Суммарный долг всех цепочек — в % от кошелька.
+TOTAL_DEBT_WARN_PCT = float(os.getenv("OPS_TOTAL_DEBT_WARN_PCT", "40"))
+TOTAL_DEBT_CRIT_PCT = float(os.getenv("OPS_TOTAL_DEBT_CRIT_PCT", "60"))
 DAILY_NET_WARN_USD = -3.0
 DAILY_NET_CRIT_USD = -5.0
 FILE_STALE_SEC = {
@@ -87,6 +94,23 @@ def _f(value: Any, default: float = 0.0) -> float:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def _wallet_value(value: Any) -> Optional[float]:
+    """Кошелёк для относительных порогов: только положительное число."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if v > 0 else None
+
+
+def _debt_limits(wallet: Optional[float], warn_pct: float, crit_pct: float,
+                 fallback_warn: float, fallback_crit: float) -> Tuple[float, float]:
+    """Пороги долга в $: отрицательные доли кошелька, иначе — фолбэк."""
+    if wallet is None or wallet <= 0:
+        return fallback_warn, fallback_crit
+    return -wallet * warn_pct / 100.0, -wallet * crit_pct / 100.0
 
 
 def _iso(ts: Optional[float]) -> Optional[str]:
@@ -386,6 +410,14 @@ def _chains(root: Path, bots: dict, now: float) -> dict:
         except sqlite3.Error:
             pass
 
+    csv_rows = _read_csv(root / "data/chain_debt_live.csv")
+    last = csv_rows[-1] if csv_rows else {}
+    wallet = _wallet_value(last.get("wallet_usd")) if last else None
+    chain_warn_usd, chain_crit_usd = _debt_limits(
+        wallet, CHAIN_DEBT_WARN_PCT, CHAIN_DEBT_CRIT_PCT,
+        CHAIN_DEBT_WARN_USD, CHAIN_DEBT_CRIT_USD,
+    )
+
     out_rows: List[dict] = []
     for s in open_states:
         sym = str(s.get("symbol") or "").upper()
@@ -406,10 +438,11 @@ def _chains(root: Path, bots: dict, now: float) -> dict:
             debt = chain_debt.sum_income_for_symbols(income_rows, {sym: entry_ms[sym]})
             debt = round(debt, 4)
 
+        debt_pct = round(debt / wallet * 100.0, 4) if debt is not None and wallet else None
         level = "ok"
-        if depth >= CHAIN_DEPTH_CRIT or (debt is not None and debt <= CHAIN_DEBT_CRIT_USD):
+        if depth >= CHAIN_DEPTH_CRIT or (debt is not None and debt <= chain_crit_usd):
             level = "crit"
-        elif depth >= CHAIN_DEPTH_WARN or (debt is not None and debt <= CHAIN_DEBT_WARN_USD):
+        elif depth >= CHAIN_DEPTH_WARN or (debt is not None and debt <= chain_warn_usd):
             level = "warn"
         out_rows.append({
             "symbol": sym,
@@ -422,22 +455,46 @@ def _chains(root: Path, bots: dict, now: float) -> dict:
             "notional_usd": round(notional, 4),
             "unrealized_usd": round(unrealized, 4),
             "debt_usd": debt,
+            "debt_pct_wallet": debt_pct,
             "age_sec": None if age is None else round(age, 1),
             "level": level,
             "debt_known": debt is not None,
         })
 
     out_rows.sort(key=lambda r: (r["debt_usd"] is None, r["debt_usd"] or 0.0))
-    csv_rows = _read_csv(root / "data/chain_debt_live.csv")
-    last = csv_rows[-1] if csv_rows else {}
     computed_debt = sum(r["debt_usd"] or 0.0 for r in out_rows)
+    total_debt = (
+        round(_f(last.get("sum_realized_income_usd"), computed_debt), 4)
+        if last and last.get("sum_realized_income_usd") not in ("", None)
+        else round(computed_debt, 4)
+    )
+    debt_pct_wallet = round(total_debt / wallet * 100.0, 4) if wallet else None
+    total_level = "ok"
+    if debt_pct_wallet is not None:
+        if debt_pct_wallet <= -TOTAL_DEBT_CRIT_PCT:
+            total_level = "crit"
+        elif debt_pct_wallet <= -TOTAL_DEBT_WARN_PCT:
+            total_level = "warn"
     summary = {
         "chains": int(_f(last.get("chains"), len(out_rows))) if last else len(out_rows),
         "depth_ge4": int(_f(last.get("chains_depth_ge4"))) if last else sum(1 for r in out_rows if r["depth"] >= 4),
         "sum_notional_usd": round(_f(last.get("sum_notional_usd"), sum(r["notional_usd"] for r in out_rows)), 4),
         "sum_unrealized_usd": round(_f(last.get("sum_unrealized_usd"), sum(r["unrealized_usd"] for r in out_rows)), 4),
-        "wallet_usd": round(_f(last.get("wallet_usd")), 4) if last else None,
-        "debt_usd": round(_f(last.get("sum_realized_income_usd"), computed_debt), 4) if last and last.get("sum_realized_income_usd") not in ("", None) else round(computed_debt, 4),
+        "wallet_usd": round(wallet, 4) if wallet is not None else None,
+        "debt_usd": total_debt,
+        "debt_pct_wallet": debt_pct_wallet,
+        "total_debt_usd": total_debt,
+        "total_debt_level": total_level,
+        "thresholds": {
+            "chain_debt_warn_pct": CHAIN_DEBT_WARN_PCT,
+            "chain_debt_crit_pct": CHAIN_DEBT_CRIT_PCT,
+            "chain_debt_warn_usd": round(chain_warn_usd, 4),
+            "chain_debt_crit_usd": round(chain_crit_usd, 4),
+            "total_debt_warn_pct": TOTAL_DEBT_WARN_PCT,
+            "total_debt_crit_pct": TOTAL_DEBT_CRIT_PCT,
+            "total_debt_warn_usd": round(-wallet * TOTAL_DEBT_WARN_PCT / 100.0, 4) if wallet else None,
+            "total_debt_crit_usd": round(-wallet * TOTAL_DEBT_CRIT_PCT / 100.0, 4) if wallet else None,
+        },
         "income_complete": str(last.get("income_complete", "")) == "1" if last else None,
         "income_covered_from": last.get("income_covered_from") or None,
         "snapshot_ts": last.get("ts_utc") or None,
@@ -453,12 +510,23 @@ def _chains(root: Path, bots: dict, now: float) -> dict:
         warnings.append({"level": "crit", "area": "chains", "message": f"цепочки в crit: {crit}"})
     if warn:
         warnings.append({"level": "warn", "area": "chains", "message": f"цепочки в warn: {warn}"})
+    if total_level != "ok" and debt_pct_wallet is not None:
+        warnings.append({
+            "level": total_level, "area": "chains",
+            "message": (
+                f"суммарный долг цепочек {total_debt:.2f}$ = {debt_pct_wallet:.1f}% кошелька "
+                f"(warn {TOTAL_DEBT_WARN_PCT:.0f}% / crit {TOTAL_DEBT_CRIT_PCT:.0f}%)"
+            ),
+        })
     if summary["missing_debt"]:
         warnings.append({
             "level": "warn", "area": "chains",
             "message": f"долг неизвестен для {summary['missing_debt']} цепочек (нет entry_time в trades)",
         })
-    return {"summary": summary, "top": top, "warnings": warnings, "status": _worst(r["level"] for r in out_rows)}
+    return {
+        "summary": summary, "top": top, "warnings": warnings,
+        "status": _worst([*(r["level"] for r in out_rows), total_level]),
+    }
 
 
 def _money(root: Path) -> dict:

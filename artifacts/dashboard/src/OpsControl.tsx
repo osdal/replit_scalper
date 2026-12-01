@@ -97,6 +97,7 @@ interface OpsChainRow {
   notional_usd: number;
   unrealized_usd: number;
   debt_usd: number | null;
+  debt_pct_wallet: number | null;
   age_sec: number | null;
   level: Level;
   debt_known: boolean;
@@ -110,6 +111,19 @@ interface OpsChains {
     sum_unrealized_usd: number;
     wallet_usd: number | null;
     debt_usd: number;
+    debt_pct_wallet: number | null;
+    total_debt_usd: number;
+    total_debt_level: Level;
+    thresholds: {
+      chain_debt_warn_pct: number;
+      chain_debt_crit_pct: number;
+      chain_debt_warn_usd: number;
+      chain_debt_crit_usd: number;
+      total_debt_warn_pct: number;
+      total_debt_crit_pct: number;
+      total_debt_warn_usd: number | null;
+      total_debt_crit_usd: number | null;
+    };
     income_complete: boolean | null;
     income_covered_from: string | null;
     snapshot_ts: string | null;
@@ -343,8 +357,8 @@ function ChainsPanel({ chains }: { chains: OpsChains }) {
           <Stat label="Кошелёк" value={s.wallet_usd === null ? "—" : `$${num(s.wallet_usd, 2)}`} />
           <Stat
             label="Долг income"
-            value={fmtMoney(s.debt_usd)}
-            className={LEVEL_TEXT[s.debt_usd <= -2 ? "crit" : s.debt_usd <= -1 ? "warn" : "ok"]}
+            value={`${fmtMoney(s.debt_usd)}${s.debt_pct_wallet === null ? "" : ` (${num(s.debt_pct_wallet, 1)}%)`}`}
+            className={LEVEL_TEXT[s.total_debt_level]}
           />
         </div>
         <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-zinc-500">
@@ -393,14 +407,51 @@ function ChainsPanel({ chains }: { chains: OpsChains }) {
                   <TableCell className={`text-right text-xs ${r.unrealized_usd < 0 ? "text-amber-300" : "text-emerald-400"}`}>
                     {usd(r.unrealized_usd)}
                   </TableCell>
-                  <TableCell className={`text-right text-xs ${r.debt_usd === null ? "text-zinc-500" : r.debt_usd <= -2 ? "text-red-400" : r.debt_usd <= -1 ? "text-amber-300" : "text-zinc-300"}`}>
-                    {r.debt_known ? usd(r.debt_usd) : "нет данных"}
+                  <TableCell className={`text-right text-xs ${r.debt_usd === null ? "text-zinc-500" : r.debt_pct_wallet !== null && r.debt_pct_wallet <= -s.thresholds.chain_debt_crit_pct ? "text-red-400" : r.debt_pct_wallet !== null && r.debt_pct_wallet <= -s.thresholds.chain_debt_warn_pct ? "text-amber-300" : "text-zinc-300"}`}>
+                    {r.debt_known
+                      ? `${usd(r.debt_usd)}${r.debt_pct_wallet === null ? "" : ` (${num(r.debt_pct_wallet, 1)}%)`}`
+                      : "нет данных"}
                   </TableCell>
                   <TableCell className="text-right text-xs text-zinc-500">{age(r.age_sec)}</TableCell>
                 </TableRow>
               ))}
             </TableBody>
           </Table>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function TotalDebtCard({ chains }: { chains: OpsChains }) {
+  const s = chains.summary;
+  const th = s.thresholds;
+  const pct = s.debt_pct_wallet;
+  return (
+    <Card className="border border-zinc-800 bg-zinc-900">
+      <CardHeader className="flex flex-row items-center justify-between pb-2">
+        <CardTitle className="flex items-center gap-2 text-base text-zinc-200">
+          <Wallet className="h-4 w-4" /> Суммарный долг цепочек
+        </CardTitle>
+        <LevelBadge level={s.total_debt_level} />
+      </CardHeader>
+      <CardContent className="space-y-2">
+        <div className="flex flex-wrap items-baseline gap-2">
+          <span className={`text-2xl font-semibold ${LEVEL_TEXT[s.total_debt_level]}`}>
+            {fmtMoney(s.total_debt_usd)}
+          </span>
+          <span className="text-xs text-zinc-500">
+            {pct === null ? "кошелёк неизвестен" : `${num(pct, 1)}% кошелька`}
+            {s.wallet_usd === null ? "" : ` · кошелёк $${num(s.wallet_usd, 2)}`}
+          </span>
+        </div>
+        <div className="text-xs text-zinc-500">
+          суммарный долг: warn ≤ −{num(th.total_debt_warn_pct, 0)}% · crit ≤ −{num(th.total_debt_crit_pct, 0)}%
+          {th.total_debt_warn_usd === null ? "" : ` (${usd(th.total_debt_warn_usd)} / ${usd(th.total_debt_crit_usd)})`}
+        </div>
+        <div className="text-xs text-zinc-500">
+          одна цепочка: warn ≤ −{num(th.chain_debt_warn_pct, 0)}% · crit ≤ −{num(th.chain_debt_crit_pct, 0)}%
+          {" "}({usd(th.chain_debt_warn_usd)} / {usd(th.chain_debt_crit_usd)})
         </div>
       </CardContent>
     </Card>
@@ -637,6 +688,7 @@ export default function OpsControl() {
           <div className="grid gap-4 xl:grid-cols-2">
             <HealthPanel health={data.health} />
             <ChainsPanel chains={data.chains} />
+            <TotalDebtCard chains={data.chains} />
           </div>
           <MoneyPanel money={data.money} />
           <EventsPanel events={data.events} />

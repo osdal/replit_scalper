@@ -32,6 +32,11 @@ services:
       - OPS_PORT=5013
       - OPS_ROOT=/app
       - OPS_CACHE_TTL_SEC=10
+      # Долг цепочки и суммарный долг — в % от кошелька.
+      - OPS_CHAIN_DEBT_WARN_PCT=3
+      - OPS_CHAIN_DEBT_CRIT_PCT=6
+      - OPS_TOTAL_DEBT_WARN_PCT=40
+      - OPS_TOTAL_DEBT_CRIT_PCT=60
       - PYTHONDONTWRITEBYTECODE=1
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5013/ops/healthz', timeout=3)"]

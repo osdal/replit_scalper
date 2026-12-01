@@ -74,7 +74,9 @@ def make_db(root: str, now: float, stale: bool = False) -> None:
 def make_fixture(root: str, now: float, *, stale_bot: bool = False,
                  net_last: float = 3.0, dpnl_last: float = 0.15,
                  gate_weight: int = 1300, ban_active: bool = False,
-                 quant_locked: bool = False, quant_recover_in: float = 3600) -> None:
+                 quant_locked: bool = False, quant_recover_in: float = 3600,
+                 chain_debt: float = -2.5, chain_depth_step: int = 5,
+                 wallet_usd: float = 100.0) -> None:
     make_db(root, now, stale=stale_bot)
 
     # gate-файлы: один свежий, один протухший (протухший не должен влиять).
@@ -86,22 +88,22 @@ def make_fixture(root: str, now: float, *, stale_bot: bool = False,
         "ts": now - 3600, "used_weight_1m": 2400, "ban_until_ms": 0,
     })
 
-    # state + income: цепочка глубины 6 с долгом -2.5 (crit).
+    # state + income: цепочка с заданными глубиной и долгом (по умолчанию depth 6, -2.5).
     write_json(root, "bot/state_live_wifusdt.json", {
         "direction": "LONG", "entry_price": 0.14, "remaining_qty": 10,
-        "is_reverse": True, "reverse_chain_step": 5, "opened_at": iso(now - 600),
+        "is_reverse": True, "reverse_chain_step": chain_depth_step, "opened_at": iso(now - 600),
     })
     write_json(root, "data/chain_debt_income_live.json", {
         "covered_from": int((now - 86400) * 1000),
         "covered_to": int(now * 1000),
         "rows": [{
             "symbol": "WIFUSDT", "incomeType": "REALIZED_PNL",
-            "income": "-2.5", "time": int((now - 3600) * 1000),
+            "income": str(chain_debt), "time": int((now - 3600) * 1000),
         }],
     })
     write(root, "data/chain_debt_live.csv",
-          "ts_utc,chains,chains_depth_ge4,sum_notional_usd\n"
-          f"{iso(now - 60)},1,1,1.4\n")
+          "ts_utc,chains,chains_depth_ge4,sum_notional_usd,wallet_usd\n"
+          f"{iso(now - 60)},1,1,1.4,{wallet_usd}\n")
 
     quant_header = "time,symbol,indicator,value,triggerValue,isLocked,plannedRecoverTime\n"
     if quant_locked:
@@ -173,6 +175,45 @@ class SnapshotTest(unittest.TestCase):
         self.assertAlmostEqual(row["debt_usd"], -2.5, places=4)
         self.assertEqual(row["level"], "crit")
         self.assertEqual(snap["chains"]["summary"]["entries_matched"], 1)
+
+    def test_chain_debt_thresholds_relative_to_wallet(self):
+        # wallet=100 => warn 3% = -$3, crit 6% = -$6 (depth 1, чтобы решал долг).
+        make_fixture(self.root, self.now, chain_debt=-4.0, chain_depth_step=0,
+                     wallet_usd=100.0)
+        snap = S.build_snapshot(self.root, self.now)
+        row = snap["chains"]["top"][0]
+        self.assertAlmostEqual(row["debt_pct_wallet"], -4.0, places=4)
+        self.assertEqual(row["level"], "warn")
+        th = snap["chains"]["summary"]["thresholds"]
+        self.assertAlmostEqual(th["chain_debt_warn_usd"], -3.0, places=4)
+        self.assertAlmostEqual(th["chain_debt_crit_usd"], -6.0, places=4)
+
+        make_fixture(self.root, self.now, chain_debt=-7.0, chain_depth_step=0,
+                     wallet_usd=100.0)
+        snap = S.build_snapshot(self.root, self.now)
+        self.assertEqual(snap["chains"]["top"][0]["level"], "crit")
+
+    def test_total_chain_debt_relative_to_wallet(self):
+        # Порог суммарного долга понижен до 2/3%, чтобы проверить его отдельно
+        # от per-chain 3/6%: долг -2.5% кошелька => total warn, цепочка ok.
+        with mock.patch.object(S, "TOTAL_DEBT_WARN_PCT", 2.0), \
+                mock.patch.object(S, "TOTAL_DEBT_CRIT_PCT", 3.0):
+            make_fixture(self.root, self.now, chain_debt=-2.5, chain_depth_step=0,
+                         wallet_usd=100.0)
+            snap = S.build_snapshot(self.root, self.now)
+            summary = snap["chains"]["summary"]
+            self.assertAlmostEqual(summary["debt_pct_wallet"], -2.5, places=4)
+            self.assertEqual(summary["total_debt_level"], "warn")
+            self.assertEqual(snap["chains"]["status"], "warn")
+            self.assertTrue(any("суммарный долг" in w["message"]
+                                for w in snap["chains"]["warnings"]))
+
+            make_fixture(self.root, self.now, chain_debt=-3.5, chain_depth_step=0,
+                         wallet_usd=100.0)
+            snap = S.build_snapshot(self.root, self.now)
+            summary = snap["chains"]["summary"]
+            self.assertEqual(summary["total_debt_level"], "crit")
+            self.assertEqual(snap["chains"]["status"], "crit")
 
     def test_money_thresholds(self):
         good = S.build_snapshot(self.root, self.now)
