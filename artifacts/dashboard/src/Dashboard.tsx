@@ -935,12 +935,27 @@ export default function Dashboard() {
   const [optJobs, setOptJobs] = useState(1);
   // Фильтр по торговой паре
   const [selectedSymbol, setSelectedSymbol] = useState<string>("all");
+  const [selectedReason, setSelectedReason] = useState<string>("all");
   const symbols = [...new Set([...bots.map(b => b.symbol), ...trades.map(t => t.symbol)])]
     .filter(Boolean)
     .sort();
-  const filteredTrades = selectedSymbol === "all"
-    ? trades.filter((t) => t.status !== "rejected")
-    : trades.filter((t) => t.status !== "rejected" && t.symbol === selectedSymbol);
+  // Уникальные причины закрытия + псевдо-причина «OPEN» для незакрытых позиций
+  const reasonOptions = Array.from(new Set(
+    allTradesRaw.map(t => String(t.exit_reason || "").trim()).filter(Boolean)
+  )).sort();
+  const openTradesCount = allTradesRaw.filter(t => t.is_open && t.status !== "rejected").length;
+
+  const filteredTrades = (() => {
+    let out = selectedSymbol === "all"
+      ? trades.filter((t) => t.status !== "rejected")
+      : trades.filter((t) => t.status !== "rejected" && t.symbol === selectedSymbol);
+    if (selectedReason === "__open__") {
+      out = out.filter(t => t.is_open);
+    } else if (selectedReason !== "all") {
+      out = out.filter(t => String(t.exit_reason || "") === selectedReason);
+    }
+    return out;
+  })();
   // ── Reverse-цепочки: видны прямо в дашборде, без логов ────────────────────
   const reverseOpen = allTradesRaw.filter(t => t.is_open && (t.chain_depth ?? 1) > 1);
   const reverseRecent = allTradesRaw
@@ -2128,6 +2143,18 @@ export default function Dashboard() {
                   <option value="all">All symbols</option>
                   {symbols.map(s => (
                     <option key={s} value={s}>{s}</option>
+                  ))}
+                </select>
+                <select
+                  value={selectedReason}
+                  onChange={e => setSelectedReason(e.target.value)}
+                  className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-sm text-zinc-300 focus:outline-none focus:ring-1 focus:ring-zinc-500 sm:w-auto"
+                  title="Фильтр по причине закрытия / открытым позициям"
+                >
+                  <option value="all">All reasons</option>
+                  <option value="__open__">OPEN сейчас ({openTradesCount})</option>
+                  {reasonOptions.map(r => (
+                    <option key={r} value={r}>{r}</option>
                   ))}
                 </select>
                 <Button
