@@ -4427,35 +4427,10 @@ async def _run_live_or_paper(
             # stale_close вместо TP1. Теперь уровни считаются один раз и
             # используются и для биржевых ордеров, и для трекера.
             is_recovery = recovery_target is not None
-            if not is_recovery:
-                preset_cfg = get_preset_config(signal.preset)
-                if preset_cfg.get("tp"):
-                    tp_pct = preset_cfg["tp"]
-                    sl_pct = preset_cfg.get("sl", cfg.sl_pct)
-                    atr_abs = getattr(signal, "atr", 0) or 0
-                    if signal.direction == "LONG":
-                        mult = getattr(cfg, "atr_tp_multiplier_long", None) or getattr(cfg, "atr_tp_multiplier", 2.0)
-                    else:
-                        mult = getattr(cfg, "atr_tp_multiplier_short", None) or getattr(cfg, "atr_tp_multiplier", 2.0)
-                    dynamic_sl, dynamic_tp = _calc_atr_sl_tp(signal.entry_price, atr_abs, sl_pct, tp_pct,
-                                                             tp_multiplier=mult)
-                    # TP2 (раннер) дальше TP1, если задан atr_tp2_multiplier
-                    tp2_mult = getattr(cfg, "atr_tp2_multiplier", 0.0) or 0.0
-                    dynamic_tp2 = tp2_mult * dynamic_sl if tp2_mult > 0 and dynamic_sl > 0 else dynamic_tp
-                    sl_dist = signal.entry_price * dynamic_sl / 100
-                    tp_dist = signal.entry_price * dynamic_tp / 100
-                    tp2_dist = signal.entry_price * dynamic_tp2 / 100
-                    if signal.direction == "LONG":
-                        signal.sl_price = round(signal.entry_price - sl_dist, 8)
-                        signal.tp1_price = round(signal.entry_price + tp_dist, 8)
-                        signal.tp2_price = round(signal.entry_price + tp2_dist, 8)
-                    else:
-                        signal.sl_price = round(signal.entry_price + sl_dist, 8)
-                        signal.tp1_price = round(signal.entry_price - tp_dist, 8)
-                        signal.tp2_price = round(signal.entry_price - tp2_dist, 8)
-                    signal_data["sl_price"] = signal.sl_price
-                    signal_data["tp1_price"] = signal.tp1_price
-                    signal_data["tp2_price"] = signal.tp2_price
+            if not is_recovery and _apply_preset_atr_sl_tp(cfg, signal):
+                signal_data["sl_price"] = signal.sl_price
+                signal_data["tp1_price"] = signal.tp1_price
+                signal_data["tp2_price"] = signal.tp2_price
 
             # Атомарное резервирование слота ПЕРЕД ордером. Ранний can_open() выше —
             # информационный (ничего не занимает): до ордера проходят секунды (claim,
@@ -5715,3 +5690,42 @@ async def _run_live_or_paper(
 if __name__ == "__main__":
     asyncio.run(main())
 
+
+
+def _apply_preset_atr_sl_tp(cfg, signal) -> bool:
+    """Per-preset/ATR переопределение SL/TP перед open_position.
+
+    Возвращает True, если уровни пересчитаны. Не применяется при
+    chain_mode_x2(cfg) (fee_addon_x2): там SL/TP уже выставлены в strategy.py
+    (sl_pct + fee_addon TP = taker + maker + addon = 0.27%), и ATR-пересчёт
+    их затирает. См. strategy.py:287-298 и main.py (бывш. 4430-4458).
+    """
+    if chain_mode_x2(cfg):
+        return False
+    preset_cfg = get_preset_config(signal.preset)
+    if not preset_cfg.get("tp"):
+        return False
+    tp_pct = preset_cfg["tp"]
+    sl_pct = preset_cfg.get("sl", cfg.sl_pct)
+    atr_abs = getattr(signal, "atr", 0) or 0
+    if signal.direction == "LONG":
+        mult = getattr(cfg, "atr_tp_multiplier_long", None) or getattr(cfg, "atr_tp_multiplier", 2.0)
+    else:
+        mult = getattr(cfg, "atr_tp_multiplier_short", None) or getattr(cfg, "atr_tp_multiplier", 2.0)
+    dynamic_sl, dynamic_tp = _calc_atr_sl_tp(signal.entry_price, atr_abs, sl_pct, tp_pct,
+                                             tp_multiplier=mult)
+    # TP2 (раннер) дальше TP1, если задан atr_tp2_multiplier
+    tp2_mult = getattr(cfg, "atr_tp2_multiplier", 0.0) or 0.0
+    dynamic_tp2 = tp2_mult * dynamic_sl if tp2_mult > 0 and dynamic_sl > 0 else dynamic_tp
+    sl_dist = signal.entry_price * dynamic_sl / 100
+    tp_dist = signal.entry_price * dynamic_tp / 100
+    tp2_dist = signal.entry_price * dynamic_tp2 / 100
+    if signal.direction == "LONG":
+        signal.sl_price = round(signal.entry_price - sl_dist, 8)
+        signal.tp1_price = round(signal.entry_price + tp_dist, 8)
+        signal.tp2_price = round(signal.entry_price + tp2_dist, 8)
+    else:
+        signal.sl_price = round(signal.entry_price + sl_dist, 8)
+        signal.tp1_price = round(signal.entry_price - tp_dist, 8)
+        signal.tp2_price = round(signal.entry_price - tp2_dist, 8)
+    return True
