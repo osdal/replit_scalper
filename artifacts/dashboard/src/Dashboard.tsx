@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, Fragment } from "react";
 import OptimizerTab from "./OptimizerTab";
 import RecoveryTab from "./RecoveryTab";
 import LivePanel from "./LivePanel";
+import OpsControl from "./OpsControl";
 import { fmtKyiv, fmtKyivTime } from "./lib/kyivTime";
 import { fetchBots, fetchTrades, fetchStats, fetchDrawdown, fetchOpenTradesCount, startBot, stopBot, killBot, deleteBot, syncBinance, runBacktest, clearTrades, refreshBots, stopAllBots, clearRecoveryChains, healthz, updateConfig, closeAllAndReset, internalMe, internalStatement, internalTopUp, registrationUsers, registrationStats, registrationSetStatus, registrationDeleteUser, registrationSettings, registrationSetGift, internalClientDetail, internalSetBalance, internalSaveKeys, internalDeleteKeys, fetchPositions, type PositionView, type ClientDetail, type RegisteredUser, type RegistrationStats } from "./hooks/useApi";
 import { Card, CardContent, CardHeader, CardTitle } from "./components/ui/card";
@@ -2120,6 +2121,9 @@ export default function Dashboard() {
               <TabsTrigger value="users" className="shrink-0 px-2 text-xs data-[state=active]:bg-zinc-700 sm:px-3 sm:text-sm">
                 <Users className="w-4 h-4 mr-1.5" />Пользователи
               </TabsTrigger>
+              <TabsTrigger value="ops" className="shrink-0 px-2 text-xs data-[state=active]:bg-zinc-700 sm:px-3 sm:text-sm">
+                <ShieldCheck className="w-4 h-4 mr-1.5" />Контроль
+              </TabsTrigger>
             </TabsList>
 
             <TabsContent value="chart" className="mt-4">
@@ -2877,6 +2881,9 @@ export default function Dashboard() {
                   </div>
                 </div>
               </div>
+            </TabsContent>
+            <TabsContent value="ops" className="mt-4">
+              <OpsControl />
             </TabsContent>
           </Tabs>
         </div>

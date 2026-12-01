@@ -26,6 +26,15 @@ export default defineConfig(({ mode }) => {
   const regTarget =
     process.env.DASHBOARD_REG_TARGET || env.DASHBOARD_REG_TARGET || "http://127.0.0.1:5100";
 
+  // Read-only ops-сервис (ops/ops_server.py) для вкладки «Контроль».
+  // Это ОТДЕЛЬНЫЙ процесс: api-server не трогаем, иначе нужен рестарт
+  // api-live. В live по умолчанию считаем, что сервис поднят рядом с api
+  // (алиас api-live), но реальный адрес задаётся DASHBOARD_OPS_TARGET.
+  const opsTarget =
+    process.env.DASHBOARD_OPS_TARGET ||
+    env.DASHBOARD_OPS_TARGET ||
+    (mode === "live" ? "http://api-live:5013" : "http://127.0.0.1:5013");
+
   // Админ-токен для изменения баланса держим на стороне vite-сервера:
   // браузер не должен видеть секрет в JS. Заголовок добавляется только на
   // money-роуты, остальные /api-запросы не трогаются.
@@ -61,6 +70,12 @@ export default defineConfig(({ mode }) => {
           target: regTarget,
           changeOrigin: true,
           secure: false,
+        },
+        "/ops-api": {
+          target: opsTarget,
+          changeOrigin: true,
+          secure: false,
+          rewrite: (path) => path.replace(/^\/ops-api/, "/ops"),
         },
       },
     },

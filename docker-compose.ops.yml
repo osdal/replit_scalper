@@ -1,0 +1,47 @@
+# Read-only ops-сервис для вкладки «Контроль».
+#
+# Зачем override, а не systemd на 127.0.0.1: dashboard-live живёт в контейнере
+# и НЕ видит host loopback (проверено: 127.0.0.1:5013 из dashboard — это сам
+# контейнер, host.docker.internal не резолвится). Поэтому сервис поднимается
+# в compose-сети под alias `ops`, а на хост публикуется только 127.0.0.1:5013.
+#
+# Запуск/обновление:
+#   docker compose -f docker-compose.yml -f docker-compose.ops.yml up -d ops
+#   docker compose -f docker-compose.yml -f docker-compose.ops.yml up -d --no-deps dashboard-live
+#
+# Логи:
+#   docker compose -f docker-compose.yml -f docker-compose.ops.yml logs -f ops
+services:
+  ops:
+    # Переиспользуем локальный образ api (в нём есть python3), без новой сборки.
+    image: replit_scalper-api
+    container_name: replit_scalper-ops
+    working_dir: /app
+    restart: unless-stopped
+    command: python3 -m ops.ops_server
+    ports:
+      # Наружу только loopback: сервис read-only, но лишний доступ не нужен.
+      - "127.0.0.1:5013:5013"
+    volumes:
+      # Только чтение: сервис не пишет ни в code, ни в data.
+      - ./ops:/app/ops:ro
+      - ./bot:/app/bot:ro
+      - ./data:/app/data:ro
+    environment:
+      - OPS_HOST=0.0.0.0
+      - OPS_PORT=5013
+      - OPS_ROOT=/app
+      - OPS_CACHE_TTL_SEC=10
+      - PYTHONDONTWRITEBYTECODE=1
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5013/ops/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  dashboard-live:
+    environment:
+      # Явно дублируем, чтобы значение не потерялось при merge списков.
+      - DASHBOARD_API_TARGET=http://api-live:5001
+      - DASHBOARD_OPS_TARGET=http://ops:5013
