@@ -187,6 +187,9 @@ def _compute_targets(
         "new_bs": new_bs,
         "new_tp": new_tp,
         "risk_usd": risk_usd,
+        # Фактический риск при НОВОМ стопе (после возможного прижатия к цене):
+        # именно его пользователь увидит в таблице, чтобы сравнивать с текущим.
+        "actual_risk_usd": abs(qty * (new_sl - entry)),
         "bs_pct": bs_pct,
     }
 
@@ -219,6 +222,9 @@ async def _snapshot(order_mgr, tracker, cfg, cum_cap) -> dict:
     pos = tracker.position
     if pos is None:
         raise RuntimeError("нет открытой позиции в трекере")
+    # Свежий объём/вход с биржи: иначе TTL-кэш позиции может отдать устаревшие
+    # qty/entry, и риск посчитается не от той базы.
+    order_mgr._invalidate_position_cache()
     info = await order_mgr.get_position_info()
     if info is None:
         raise RuntimeError("позиция не найдена на бирже")
@@ -386,7 +392,7 @@ async def _build_plan(order_mgr, tracker, cfg, cum_cap, add_usdt: float) -> dict
         "new_sl": _round(new_sl, 10),
         "new_sl_backstop": _round(new_bs, 10),
         "new_tp": _round(new_tp, 10),
-        "new_risk_usd": _round(t["risk_usd"], 4),
+        "new_risk_usd": _round(t["actual_risk_usd"], 4),
         "new_sl_dist_pct": sl_dist,
         "new_tp_dist_pct": _pct_dist(new_tp, mark),
         "new_cap_dist_pct": _pct_dist(mark - cap_left_new / new_qty, mark)
@@ -494,10 +500,23 @@ async def _execute(order_mgr, tracker, cfg, cum_cap, log, add_usdt: float) -> di
             pass
         raise RuntimeError("market-ордер не исполнился")
 
-    info = await _wait_position(order_mgr, direction, qty_old + filled * 0.9)
-    new_qty = float(info["qty"])
-    new_entry = float(info["entry_price"])
+    try:
+        info = await _wait_position(order_mgr, direction, qty_old + filled * 0.9)
+        new_qty = float(info["qty"])
+        new_entry = float(info["entry_price"])
+    except Exception as e:
+        # Биржа не подтвердила объём за 12с. Старый TP уже снят — оставлять
+        # позицию без цели нельзя. Считаем по оценке и всё равно ставим TP/SL.
+        log.warning(f"[SCALE] position not confirmed, using estimate | {e}")
+        new_qty = qty_old + float(filled)
+        fill_px = float(vwap or before.get("mark") or 0) or float(before.get("entry") or 0)
+        new_entry = (
+            (qty_old * float(before.get("entry") or 0) + float(filled) * fill_px)
+            / max(new_qty, 1e-12)
+        )
     mark = await _mark_price(order_mgr, cfg.symbol)
+    if mark <= 0:
+        mark = float(before.get("mark") or before.get("entry") or 0)
 
     tick, bs_pct = _tick_and_bs(order_mgr, cfg)
     t = _compute_targets(
@@ -569,7 +588,7 @@ async def _execute(order_mgr, tracker, cfg, cum_cap, log, add_usdt: float) -> di
         "sl": _round(new_sl, 10),
         "sl_backstop": _round(t["new_bs"], 10),
         "tp": _round(new_tp, 10),
-        "risk_usd": _round(t["risk_usd"], 4),
+        "risk_usd": _round(t["actual_risk_usd"], 4),
         "filled_qty": _round(filled, 8),
         "vwap": _round(vwap, 10),
         "chunks": chunks,
