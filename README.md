@@ -475,10 +475,9 @@ q       = S_total - N               # объём новой ноги
 то есть в разы ниже. `reverse_sl_pct=1%` заставляет бота действовать раньше биржевого backstop `2%` —
 это дополнительно снижает убыток.
 
-**One-way mode и -4400**: Binance в one-way режиме (`dualSidePosition=false`)
-не позволяет перевернуть позицию одним market-ордером. `-4400 «only reduceOnly
-order is allowed»` — это **ограничение Binance Futures Quantitative Rules на
-отдельный символ** (символ временно переведён в режим «только reduceOnly»,
+**-4400 «only reduceOnly order is allowed»**: это **ограничение Binance
+Futures Quantitative Rules на отдельный символ** (символ временно переведён
+в режим «только reduceOnly»,
 например при слишком большом числе ордеров/отмен), а **не** глобальный запрет
 one-way-переворота: разрешены только `reduceOnly`-ордера. Это transient-отказ —
 хедж и SL первой ноги откладываются до снятия ограничения, а не закрывают
