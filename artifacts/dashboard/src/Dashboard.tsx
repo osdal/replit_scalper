@@ -4,7 +4,7 @@ import RecoveryTab from "./RecoveryTab";
 import LivePanel from "./LivePanel";
 import OpsControl from "./OpsControl";
 import { fmtKyiv, fmtKyivTime } from "./lib/kyivTime";
-import { fetchBots, fetchTrades, fetchStats, fetchDrawdown, fetchOpenTradesCount, startBot, stopBot, killBot, deleteBot, syncBinance, runBacktest, clearTrades, refreshBots, stopAllBots, clearRecoveryChains, healthz, updateConfig, closeAllAndReset, internalMe, internalStatement, internalTopUp, registrationUsers, registrationStats, registrationSetStatus, registrationDeleteUser, registrationSettings, registrationSetGift, internalClientDetail, internalSetBalance, internalSaveKeys, internalDeleteKeys, fetchPositions, type PositionView, type ClientDetail, type RegisteredUser, type RegistrationStats } from "./hooks/useApi";
+import { fetchBots, fetchTrades, fetchStats, fetchDrawdown, fetchOpenTradesCount, startBot, stopBot, killBot, deleteBot, syncBinance, runBacktest, clearTrades, refreshBots, stopAllBots, clearRecoveryChains, healthz, updateConfig, closeAllAndReset, internalMe, internalStatement, internalTopUp, registrationUsers, registrationStats, registrationSetStatus, registrationDeleteUser, registrationSettings, registrationSetGift, internalClientDetail, internalSetBalance, internalSaveKeys, internalDeleteKeys, fetchPositions, type PositionView, type ClientDetail, type RegisteredUser, type RegistrationStats, scalePreview, scaleExecute, type ScaleResult } from "./hooks/useApi";
 import { Card, CardContent, CardHeader, CardTitle } from "./components/ui/card";
 import { Badge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
@@ -210,6 +210,18 @@ interface BotConfig {
 function fmt(n: number | null | undefined, decimals = 2) {
   if (n == null) return "—";
   return n.toFixed(decimals);
+}
+
+// Цены бывают и $0.000012, и $60000 — toFixed(4) для мелких монет бесполезен.
+// Показываем знаков столько, сколько нужно, чтобы цифры были различимы.
+function fmtPrice(n: number | null | undefined) {
+  if (n == null || !Number.isFinite(n)) return "—";
+  if (n === 0) return "0";
+  const abs = Math.abs(n);
+  if (abs >= 1000) return n.toFixed(2);
+  if (abs >= 1) return n.toFixed(4);
+  if (abs >= 0.01) return n.toFixed(5);
+  return n.toPrecision(6);
 }
 
 function fmtTime(iso: string | null) {
@@ -633,6 +645,179 @@ function grossPnl(t: Trade): number | null {
   return t.pnl == null ? null : t.pnl + (t.commission ?? 0);
 }
 
+// Модалка «Добавить объём». Обязательный двухшаговый сценарий:
+//   1) «Пересчитать» — preview: бот считает новые SL/TP, НЕ трогая биржу;
+//   2) «Отправить» — execute: реальный MARKET + переустановка TP/backstop.
+// Пока не нажали «Пересчитать», отправить нельзя — так исключаем слепую
+// операцию с объёмом, который пользователь не видел в новых уровнях.
+function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => void }) {
+  const [amount, setAmount] = useState("");
+  const [preview, setPreview] = useState<ScaleResult | null>(null);
+  const [done, setDone] = useState<ScaleResult | null>(null);
+  const [busy, setBusy] = useState<"preview" | "execute" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const amountNum = Number(amount);
+  const amountValid = Number.isFinite(amountNum) && amountNum > 0;
+
+  const resetCalc = () => { setPreview(null); setDone(null); setError(null); };
+
+  async function handlePreview() {
+    if (!amountValid) { setError("Введите сумму больше 0"); return; }
+    setBusy("preview"); setError(null); setPreview(null); setDone(null);
+    try {
+      const r = await scalePreview(trade.symbol, amountNum);
+      if (!r.ok) setError(r.error || "Не удалось пересчитать");
+      else setPreview(r);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleExecute() {
+    if (!preview || !amountValid) return;
+    setBusy("execute"); setError(null);
+    try {
+      const r = await scaleExecute(trade.symbol, amountNum);
+      if (!r.ok) setError(r.error || "Не удалось выполнить");
+      else setDone(r);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const before = preview?.before;
+  const plan = preview?.plan;
+  const after = done?.after;
+  const warnings = done?.warnings ?? preview?.warnings ?? [];
+
+  const rows: [string, string, string][] = before && plan ? [
+    ["Средний вход", `$${fmtPrice(before.entry)}`, `$${fmtPrice(plan.new_entry)}`],
+    ["Объём", `${before.qty ?? "—"}`, `${plan.new_qty ?? "—"}`],
+    ["Стоп (виртуальный SL)", `$${fmtPrice(before.sl)}`, `$${fmtPrice(plan.new_sl)}`],
+    ["Стоп биржевой (backstop)", before.sl_backstop ? `$${fmtPrice(before.sl_backstop)}` : "—", `$${fmtPrice(plan.new_sl_backstop)}`],
+    ["Тейк-профит (TP)", `$${fmtPrice(before.tp)}`, `$${fmtPrice(plan.new_tp)}`],
+    ["До SL", before.sl_dist_pct != null ? `${before.sl_dist_pct}%` : "—", plan.new_sl_dist_pct != null ? `${plan.new_sl_dist_pct}%` : "—"],
+    ["До TP", before.tp_dist_pct != null ? `${before.tp_dist_pct}%` : "—", plan.new_tp_dist_pct != null ? `${plan.new_tp_dist_pct}%` : "—"],
+    ["Риск в стопе, $", before.risk_usd != null ? `$${fmt(before.risk_usd, 2)}` : "—", plan.new_risk_usd != null ? `$${fmt(plan.new_risk_usd, 2)}` : "—"],
+    ["До лимита убытка", before.cap_dist_pct != null ? `${before.cap_dist_pct}%` : "—", plan.new_cap_dist_pct != null ? `${plan.new_cap_dist_pct}%` : "—"],
+  ] : [];
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={onClose}>
+      <div
+        className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-zinc-700 bg-zinc-900 shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
+          <div>
+            <h3 className="text-base font-semibold text-zinc-100">Добавить объём · {trade.symbol}</h3>
+            <p className="text-xs text-zinc-500">
+              {trade.direction} · текущий вход ${fmtPrice(trade.entry_price)} · объём {trade.qty}
+            </p>
+          </div>
+          <Button variant="outline" size="sm" onClick={onClose}>Закрыть</Button>
+        </div>
+
+        <div className="space-y-4 p-5">
+          <div className="space-y-2">
+            <label className="text-xs text-zinc-400">Сумма добавки, USDT (это размер позиции, не маржа)</label>
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                placeholder="например 5"
+                value={amount}
+                onChange={(e) => { setAmount(e.target.value); resetCalc(); }}
+                className="rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-sky-500 focus:outline-none sm:w-48"
+              />
+              <Button size="sm" onClick={() => void handlePreview()} disabled={!amountValid || busy !== null}>
+                {busy === "preview" ? <RefreshCw className="w-4 h-4 mr-1.5 animate-spin" /> : <RefreshCw className="w-4 h-4 mr-1.5" />}
+                Пересчитать
+              </Button>
+            </div>
+            <p className="text-[11px] text-zinc-500">
+              Сначала «Пересчитать» — увидите новые SL/TP и расстояние до цены. Кнопка отправки появится только после расчёта.
+            </p>
+          </div>
+
+          {error && (
+            <div className="rounded-md border border-red-700/50 bg-red-900/30 px-3 py-2 text-xs text-red-200">{error}</div>
+          )}
+
+          {before && plan && (
+            <div className="overflow-x-auto rounded-lg border border-zinc-800">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b border-zinc-800 text-xs text-zinc-500">
+                    <th className="px-3 py-2 text-left">Параметр</th>
+                    <th className="px-3 py-2 text-right">Сейчас</th>
+                    <th className="px-3 py-2 text-right">После добавки</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map(([label, a, b]) => (
+                    <tr key={label} className="border-b border-zinc-800/50">
+                      <td className="px-3 py-1.5 text-xs text-zinc-400">{label}</td>
+                      <td className="px-3 py-1.5 text-right font-mono text-xs text-zinc-400">{a}</td>
+                      <td className="px-3 py-1.5 text-right font-mono text-xs text-sky-300">{b}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {warnings.length > 0 && (
+            <div className="rounded-md border border-amber-700/50 bg-amber-900/20 px-3 py-2 text-xs text-amber-200">
+              <div className="mb-1 flex items-center gap-1 font-semibold">
+                <AlertTriangle className="h-3.5 w-3.5" /> Предупреждения
+              </div>
+              <ul className="list-disc space-y-0.5 pl-4">
+                {warnings.map((w, i) => <li key={i}>{w}</li>)}
+              </ul>
+            </div>
+          )}
+
+          {preview && !done && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs text-zinc-500">
+                Нужно маржи ≈ <span className="font-mono text-zinc-300">${fmt(plan?.margin_usd, 2)}</span>
+                {" "}· нотионал после ≈ <span className="font-mono text-zinc-300">${fmt(plan?.new_notional_usd, 2)}</span>
+              </div>
+              <Button
+                size="sm"
+                onClick={() => void handleExecute()}
+                disabled={busy !== null}
+                className="bg-emerald-600 text-white hover:bg-emerald-500"
+              >
+                {busy === "execute" ? <RefreshCw className="w-4 h-4 mr-1.5 animate-spin" /> : <Zap className="w-4 h-4 mr-1.5" />}
+                Отправить на биржу
+              </Button>
+            </div>
+          )}
+
+          {done && after && (
+            <div className="rounded-md border border-emerald-700/50 bg-emerald-900/20 px-3 py-2 text-xs text-emerald-200">
+              <div className="mb-1 flex items-center gap-1 font-semibold">
+                <CheckCircle2 className="h-3.5 w-3.5" /> Готово
+              </div>
+              Объём {after.qty}, вход ${fmtPrice(after.entry)}, SL ${fmtPrice(after.sl)}, TP ${fmtPrice(after.tp)}.
+              {" "}Исполнено {after.filled_qty} @ ${fmtPrice(after.vwap)}.
+              {" "}TP {after.tp_placed ? "поставлен" : "не поставлен (см. лог бота)"}.
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function TradesTable({ trades }: { trades: Trade[] }) {
   const sumPnl = trades.reduce((acc, t) => acc + (t.pnl ?? 0), 0);
   const sumCommission = trades.reduce((acc, t) => acc + (t.commission ?? 0), 0);
@@ -641,6 +826,7 @@ function TradesTable({ trades }: { trades: Trade[] }) {
   const backstopCount = trades.filter((t) => t.exit_reason === "REVERSE_BACKSTOP").length;
   const tpCount = trades.filter((t) => t.exit_reason?.startsWith("TP")).length;
   const slCount = trades.filter((t) => t.exit_reason === "SL").length;
+  const [scaleTrade, setScaleTrade] = useState<Trade | null>(null);
 
   return (
     <div className="space-y-2">
@@ -675,14 +861,14 @@ function TradesTable({ trades }: { trades: Trade[] }) {
         <Table className="min-w-[1130px]">
           <TableHeader>
             <TableRow className="border-zinc-800 hover:bg-transparent">
-              {["Symbol", "Dir", "Entry", "Exit", "Qty", "Size $", "Gross", "Fees", "Net", "Leg", "Cycle", "Legs", "Reason", "Mode", "Open (Киев)", "Close (Киев)"].map((h) => (
+              {["Symbol", "Dir", "Entry", "Exit", "Qty", "Size $", "Gross", "Fees", "Net", "Leg", "Cycle", "Legs", "Reason", "Mode", "Open (Киев)", "Close (Киев)", "Действие"].map((h) => (
                 <TableHead key={h} className="text-zinc-400 text-xs" title={h === "Size $" ? "Стоимость позиции: количество × цена входа" : undefined}>{h}</TableHead>
               ))}
             </TableRow>
           </TableHeader>
           <TableBody>
             {trades.length === 0 && (
-              <TableRow><TableCell colSpan={16} className="text-center text-zinc-500 py-8">No trades</TableCell></TableRow>
+              <TableRow><TableCell colSpan={17} className="text-center text-zinc-500 py-8">No trades</TableCell></TableRow>
             )}
             {trades.map((t) => {
               const gross = grossPnl(t);
@@ -781,12 +967,30 @@ function TradesTable({ trades }: { trades: Trade[] }) {
                 </TableCell>
                 <TableCell className="text-zinc-400 text-xs">{fmtTime(t.entry_time)}</TableCell>
                 <TableCell className="text-zinc-400 text-xs">{fmtTime(t.exit_time)}</TableCell>
+                <TableCell>
+                  {t.is_open && t.mode === "live" ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 text-[11px]"
+                      title="Добавить объём и приблизить SL/TP к текущей цене"
+                      onClick={() => setScaleTrade(t)}
+                    >
+                      Объём
+                    </Button>
+                  ) : (
+                    <span className="text-xs text-zinc-600">—</span>
+                  )}
+                </TableCell>
               </TableRow>
               );
             })}
           </TableBody>
         </Table>
       </div>
+      {scaleTrade && (
+        <ScaleVolumeModal trade={scaleTrade} onClose={() => setScaleTrade(null)} />
+      )}
     </div>
   );
 }

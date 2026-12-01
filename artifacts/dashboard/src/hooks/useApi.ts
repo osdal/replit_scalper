@@ -489,3 +489,100 @@ export async function updateGlobalLimits(
     body: JSON.stringify({ max_positions, max_positions_with_expired, max_position_loss_pct }),
   });
 }
+
+// ── Добавление объёма к открытой позиции (README §26) ────────────────────────
+// Отдельный сервис на 127.0.0.1:5200, наружу отдаётся Caddy по /scale-api/*.
+// Он лишь передаёт команду процессу бота через файл и ждёт ответ: уровни
+// (SL/TP/объём) живут в памяти бота, поэтому исполняет их сам бот.
+const SCALE_API = (import.meta.env.VITE_SCALE_URL as string | undefined) || "/scale-api";
+
+export interface ScaleLevelView {
+  direction?: string;
+  is_reverse?: boolean;
+  chain_step?: number;
+  qty?: number;
+  entry?: number;
+  mark?: number;
+  sl?: number;
+  sl_backstop?: number | null;
+  tp?: number;
+  risk_usd?: number | null;
+  upnl?: number;
+  cycle_pnl?: number;
+  wallet?: number;
+  cap_pct?: number;
+  cap_usd?: number;
+  cap_left_usd?: number;
+  sl_dist_pct?: number | null;
+  tp_dist_pct?: number | null;
+  cap_dist_pct?: number | null;
+  notional_usd?: number;
+}
+
+export interface ScalePlanView {
+  add_usdt?: number;
+  add_qty?: number;
+  fill_price_est?: number;
+  margin_usd?: number;
+  new_qty?: number;
+  new_entry?: number;
+  new_sl?: number;
+  new_sl_backstop?: number;
+  new_tp?: number;
+  new_risk_usd?: number;
+  new_sl_dist_pct?: number | null;
+  new_tp_dist_pct?: number | null;
+  new_cap_dist_pct?: number | null;
+  new_notional_usd?: number;
+}
+
+export interface ScaleAfterView {
+  qty?: number;
+  entry?: number;
+  mark?: number;
+  sl?: number;
+  sl_backstop?: number;
+  tp?: number;
+  risk_usd?: number;
+  filled_qty?: number;
+  vwap?: number;
+  chunks?: number;
+  tp_placed?: boolean;
+  backstop_algo_id?: number | null;
+  sl_dist_pct?: number | null;
+  tp_dist_pct?: number | null;
+}
+
+export interface ScaleResult {
+  id?: string;
+  symbol?: string;
+  action?: string;
+  ok: boolean;
+  error?: string | null;
+  before?: ScaleLevelView;
+  plan?: ScalePlanView;
+  after?: ScaleAfterView;
+  warnings?: string[];
+}
+
+async function scaleRequest(
+  action: "preview" | "execute",
+  symbol: string,
+  addUsdt: number,
+): Promise<ScaleResult> {
+  return apiFetch(`${SCALE_API}/${action}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ symbol, add_usdt: addUsdt }),
+    // preview — быстрый расчёт; execute включает MARKET-ордер и постановку TP/SL.
+    timeoutMs: action === "preview" ? 35000 : 130000,
+  });
+}
+
+export function scalePreview(symbol: string, addUsdt: number): Promise<ScaleResult> {
+  return scaleRequest("preview", symbol, addUsdt);
+}
+
+export function scaleExecute(symbol: string, addUsdt: number): Promise<ScaleResult> {
+  return scaleRequest("execute", symbol, addUsdt);
+}

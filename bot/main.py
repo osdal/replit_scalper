@@ -38,6 +38,7 @@ from preset_config import get_preset_config
 from signal_handler import SignalHandler
 from order_manager import OrderManager
 from cum_loss_cap import CumLossCap, CapSnapshot
+from scale_command import scale_command_loop
 from position_tracker import PositionTracker, Position, _to_epoch_ms
 from binance_gate import AccountGate, wrap_client
 from backtester import run_backtest
@@ -5641,6 +5642,13 @@ async def _run_live_or_paper(
 
     time_profit_task = asyncio.create_task(_time_profit_close_check())
 
+    # Добавление объёма к позиции по команде из дашборда (см. README §26).
+    # Команда приходит файлом в data/scale_cmd/, исполняется в этом процессе,
+    # чтобы не было гонки со state между внешним скриптом и ботом.
+    scale_task = asyncio.create_task(
+        scale_command_loop(order_mgr, tracker, cfg, log, _CUM_CAP, shutdown_event)
+    )
+
     log.info(f"Listening for candles | {cfg.symbol} {cfg.timeframe} ...")
 
     handlers = {cfg.timeframe: on_candle}
@@ -5675,7 +5683,7 @@ async def _run_live_or_paper(
     except (asyncio.TimeoutError, asyncio.CancelledError):
         pass
 
-    _cancel_tasks = [check_task, flat_reconcile_task, sim_task, watchdog_task, time_profit_task, tick_task, heartbeat_task, graceful_task]
+    _cancel_tasks = [check_task, flat_reconcile_task, sim_task, watchdog_task, time_profit_task, tick_task, heartbeat_task, graceful_task, scale_task]
     if relay_task is not None:
         _cancel_tasks.append(relay_task)
     for task in _cancel_tasks:
