@@ -5695,11 +5695,6 @@ async def _run_live_or_paper(
                 pass
 
 
-if __name__ == "__main__":
-    asyncio.run(main())
-
-
-
 def _apply_preset_atr_sl_tp(cfg, signal) -> bool:
     """Per-preset/ATR переопределение SL/TP перед open_position.
 
@@ -5737,3 +5732,8 @@ def _apply_preset_atr_sl_tp(cfg, signal) -> bool:
         signal.tp1_price = round(signal.entry_price - tp_dist, 8)
         signal.tp2_price = round(signal.entry_price - tp2_dist, 8)
     return True
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
