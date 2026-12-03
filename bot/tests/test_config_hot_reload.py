@@ -67,12 +67,12 @@ class HotReloadTest(unittest.TestCase):
             **BASE,
             "max_position_notional_usd": 50.0,
             "expired_after_minutes": 30,
-            "position_loss_pct": 12.5,
+            "max_positions": 7,
         })
         self.assertTrue(self.reload())
         self.assertEqual(self.cfg.max_position_notional_usd, 50.0)
         self.assertEqual(self.cfg.expired_after_minutes, 30)
-        self.assertEqual(self.cfg.position_loss_pct, 12.5)
+        self.assertEqual(self.cfg.max_positions, 7)
 
     def test_restart_required_field_not_applied(self):
         self.write({**BASE, "leverage": 50, "timeframe": "15m"})

@@ -62,8 +62,8 @@ EXPIRED_MIN_PROFIT_MIN_USD = float(os.getenv("EXPIRED_MIN_PROFIT_MIN_USD") or "0
 EXPIRED_MIN_PROFIT_MAX_USD = float(os.getenv("EXPIRED_MIN_PROFIT_MAX_USD") or "0")
 def _resolve_cum_loss_pct() -> float:
     """Тот же источник, что у бота: data/global_limits_<env>.json →
-    max_position_loss_pct..env REVERSE_CUM_LOSS_PCT больше не используется —
-    единственный лимит убытка задаётся из дашборда в global_limits_<env>.json."""
+    max_position_loss_pct. Единственный лимит убытка задаётся из дашборда;
+    env-переменных для него больше нет."""
     explicit = os.getenv("GLOBAL_LIMITS_FILE")
     env = (os.getenv("BOT_ENV") or "").strip().lower()
     if env not in ("live", "testnet"):

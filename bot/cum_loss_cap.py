@@ -47,8 +47,8 @@ class CapSnapshot:
     # (EXPIRED_HARD_CLOSE_HOURS), т.е. цикл закрывается принудительно даже
     # в минусе, а не потому что достигнут минимальный плюс/cum-loss cap.
     deadline: bool = False
-    # fee_addon_x2: порог задан в USD на символ (chain_loss_cap_usd), а не в
-    # % от депозита. 0 = порог считается как ref*pct/100.
+    # Единственный порог — ref*pct/100 от глобального max_position_loss_pct
+    # (поле usd_cap оставлено для совместимости и всегда 0).
     usd_cap: float = 0.0
 
     @property

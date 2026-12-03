@@ -176,12 +176,17 @@ def _global_limits_file() -> str:
 
 
 def _resolve_cum_loss_pct() -> float:
-    """Текущий лимит убытка позиции (% депозита), кэш 5с."""
+    """Текущий лимит убытка позиции (% депозита), кэш 5с.
+
+    Единственный источник — data/global_limits_<env>.json. При ошибке чтения
+    возвращаем последнее известное значение (а если его ещё нет — 0.0):
+    CumLossCap сравнивает pct с нулём, поэтому None здесь недопустим.
+    """
     now = time.time()
     cached = _CUM_PCT_CACHE["pct"]
     if cached is not None and now - _CUM_PCT_CACHE["ts"] < _CUM_PCT_CACHE_SEC:
         return cached
-    pct = None
+    pct = 0.0
     try:
         with open(_global_limits_file(), "r", encoding="utf-8") as f:
             raw = json.load(f)
@@ -189,7 +194,7 @@ def _resolve_cum_loss_pct() -> float:
         if value is not None:
             pct = max(0.0, float(value))
     except Exception:
-        pct = None
+        pct = float(cached or 0.0)
     _CUM_PCT_CACHE["ts"] = now
     _CUM_PCT_CACHE["pct"] = pct
     return pct
@@ -1606,8 +1611,8 @@ async def _backstop_chain_cum_cap(
     следующую ногу после биржевого backstop.
 
     Та же логика, что в виртуальной SL-ветке, но `fresh=True` и уже посчитанный
-    `cycle_net`: порог = `chain_loss_cap_usd` для chain_mode="fee_addon_x2"
-    (работает даже при глобальном pct=0), иначе ref*pct/100. Глубина цепочки
+    `cycle_net`: порог = ref*pct/100 (единственный лимит — глобальный
+    max_position_loss_pct из дашборда). Глубина цепочки
     (chain_max_steps) проверяется отдельно вызывающим.
     """
     try:
@@ -2391,7 +2396,7 @@ async def _run_live_or_paper(
     # Горячее перечитывание конфига: дашборд пишет правки в config_<symbol>.yaml,
     # бот применяет их без рестарта. open_position() перечитывает файл перед
     # каждым входом (гарантия для сайзинга), а этот watcher — чтобы лимиты
-    # управления позицией (expired_after_minutes, position_loss_pct и т.п.)
+    # управления позицией (expired_after_minutes, max_positions и т.п.)
     # обновлялись и без нового входа.
     _config_task = None
     if config_path:
@@ -3970,8 +3975,8 @@ async def _run_live_or_paper(
                                             new_dir = ("LONG" if pos.direction == "SHORT"
                                                        else "SHORT")
                                             # Cumulative loss cap ПЕРЕД новой ногой:
-                                            # при chain_mode="fee_addon_x2" порог =
-                                            # chain_loss_cap_usd (как в виртуальной SL).
+                                            # порог = ref*max_position_loss_pct/100
+                                            # (единственный лимит из дашборда).
                                             # Глубина уже проверена chain_max_steps выше.
                                             rev = None
                                             if not await _backstop_chain_cum_cap(
@@ -4154,25 +4159,8 @@ async def _run_live_or_paper(
                 await _track_skipped_signal(reporter, raw_signal, cfg, "skip:preset_limit")
                 return
 
-            # Loss streak protection: skip next signal(s) after consecutive losses
-            if _consecutive_losses >= 3 and _last_loss_time > 0:
-                if time.time() - _last_loss_time >= _loss_streak_reset_after:
-                    _consecutive_losses = 0
-                    _last_loss_time = 0.0
-                    log.info(f"[LOSS_STREAK] Cooldown passed, resetting consecutive losses counter")
-            if getattr(cfg, "loss_streak_skip_enabled", True):
-                if _consecutive_losses >= 7:
-                    log.debug(f"[LOSS_STREAK] Skip signal for {cfg.symbol}: {_consecutive_losses} consecutive losses >= 7")
-                    await _track_skipped_signal(reporter, raw_signal, cfg, "skip:loss_streak_7")
-                    return
-                if _consecutive_losses >= 5:
-                    log.debug(f"[LOSS_STREAK] Skip signal for {cfg.symbol}: {_consecutive_losses} consecutive losses >= 5")
-                    await _track_skipped_signal(reporter, raw_signal, cfg, "skip:loss_streak_5")
-                    return
-                if _consecutive_losses >= 3:
-                    log.debug(f"[LOSS_STREAK] Skip signal for {cfg.symbol}: {_consecutive_losses} consecutive losses >= 3")
-                    await _track_skipped_signal(reporter, raw_signal, cfg, "skip:loss_streak_3")
-                    return
+            # Loss streak protection удалена: единственный лимит убытка —
+            # max_position_loss_pct (убыток позиции) из дашборда.
 
             signal = raw_signal
             signal_data = _build_signal_data(signal, cfg)

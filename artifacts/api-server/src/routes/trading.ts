@@ -393,39 +393,10 @@ router.post("/check", async (req, res) => {
       control.paused_remaining = 0;
     }
 
-    // Дневной лимит убытков — жёсткая остановка на день (по нетто-результату).
-    // При выключенном флаге не блокируем даже сохранённый tripped.
-    if (dailyEnabled && daily && daily.tripped) {
-      return res.json({
-        allowed: false,
-        reason: "daily_loss_limit",
-        positions_open: positions,
-        loss_streak: control.loss_streak,
-        paused_remaining: control.paused_remaining,
-        daily_loss: Number(daily_loss.toFixed(2)),
-        daily_net: Number(daily_net.toFixed(2)),
-        daily_loss_limit_usd: daily.limit_usd,
-        daily_loss_limit_pct: daily.pct,
-        daily_day: daily.day,
-        daily_baseline_usd: daily.baseline,
-      });
-    }
-
-    // Блок после серии убытков активен: при достижении loss_streak_trigger пауза
-    // блокирует новые ВХОДЫ (реальные позиции), пока не будет прибыльной сделки.
-    // Отклонённые (rejected) сделки по договорённости открываются как позиции и
-    // могут снять паузу прибыльной симуляцией.
-    if (control.paused_remaining > 0) {
-      return res.json({
-        allowed: false,
-        reason: "loss_streak",
-        positions_open: positions,
-        loss_streak: control.loss_streak,
-        paused_remaining: control.paused_remaining,
-        daily_loss: Number(daily_loss.toFixed(2)),
-        daily_net: Number(daily_net.toFixed(2)),
-      });
-    }
+    // Дневной лимит убытка и пауза после серии убытков удалены по требованию:
+    // единственный лимит убытка — max_position_loss_pct (убыток конкретной
+    // позиции), который применяет сам бот. Здесь остаются только лимиты
+    // количества позиций (слоты) — они не связаны с убытком.
 
     // Лимит позиций: проверка и (при reserve) занятие слота — под одной блокировкой,
     // иначе синхронные сигналы многих ботов видят один и тот же счётчик (race).
@@ -530,31 +501,22 @@ router.post("/result", async (req, res) => {
     const { pnl, simulated } = req.body;
     if (pnl === undefined) return res.status(400).json({ error: "pnl is required" });
 
-    const cfg = readConfig();
     const control = await getControlRow();
     const now = new Date().toISOString();
 
     let loss_streak = control.loss_streak;
-    let paused_remaining = control.paused_remaining;
+    // Пауза после серии убытков удалена: paused_remaining всегда 0.
+    // Счётчик подряд убытков остаётся только для отображения в дашборде.
+    const paused_remaining = 0;
 
     if (simulated === true) {
-      // Симулированная (отклонённая) сделка: только победа снимает блок,
+      // Симулированная (отклонённая) сделка: победа обнуляет счётчик,
       // убыток не трогает реальный счётчик.
-      if (pnl >= 0) {
-        loss_streak = 0;
-        paused_remaining = 0;
-      }
+      if (pnl >= 0) loss_streak = 0;
     } else {
-      // Реальная сделка. Вариант 3: блокируем входы до первой прибыльной сделки.
-      if (pnl >= 0) {
-        loss_streak = 0;
-        paused_remaining = 0;
-      } else {
-        loss_streak += 1;
-        if (loss_streak >= cfg.loss_streak_trigger) {
-          paused_remaining = 1;
-        }
-      }
+      // Реальная сделка: считаем серию, но входы не блокируем.
+      if (pnl >= 0) loss_streak = 0;
+      else loss_streak += 1;
     }
 
     await db.update(tradingControlTable)

@@ -57,7 +57,6 @@ class Config:
     max_positions: int = 1            # Макс. одновременно открытых позиций (включая recovery). 0 = без лимита.
     max_positions_with_expired: int = 3  # Макс. открытых позиций включая протухшие (0 = без лимита).
     slot_release_minutes: int = 360   # Через N минут позиция перестаёт занимать слот max_positions (0 = никогда). НЕ закрывает позицию.
-    total_loss_pct: float = 10.0      # Дневной стоп: net за день <= -N% баланса на начало дня (Europe/Kyiv), 0 = выкл.
     signal_cooldown_min: int = 0      # Кулдаун между сигналами на один символ в минутах (0 = выкл)
     rsi_period: int = 14              # RSI период (0 = выкл)
     rsi_low: int = 30                 # RSI low threshold для LONG
@@ -104,8 +103,6 @@ class Config:
                                            # sl = E_rev*(1+pct/100), reverse LONG sl = E_rev*(1-pct/100).
     reverse_chain_max: int = 10            # Макс. шагов reverse за цикл. 0 = БЕЗ ЛИМИТА (добавляем
                                             # ногу сколько нужно). step >= max → нет нового плеча, force-close.
-    loss_streak_skip_enabled: bool = True  # False = НЕ пропускать сигналы после серии убытков
-                                           # (skip:loss_streak_3/5/7).
     reverse_fee_buffer_pct: float = 0.0   # Опциональная ДОП. маржа к окну безубытка сверх явных комиссий:
                                            # w = reverse_breakeven_pct + reverse_fee_buffer_pct.
                                            # Комиссии теперь учитываются явно (taker_fee_pct) в unified
@@ -211,9 +208,9 @@ HOT_RELOAD_FIELDS = frozenset({
     "trend_block_short", "block_hours_utc", "excluded_presets", "enabled_presets",
     "adx_threshold", "time_profit_close_hours", "max_open_per_cycle",
     "signal_cooldown_min", "rsi_low", "rsi_high", "volume_multiplier", "entry_on",
-    # Лимиты управления позициями и дневной стоп.
+    # Лимиты управления позициями.
     "expired_after_minutes", "max_positions", "max_positions_with_expired",
-    "slot_release_minutes", "position_loss_pct", "total_loss_pct",
+    "slot_release_minutes",
     # Reverse-цепочка и комиссии.
     "reverse_chain_max", "reverse_breakeven_pct", "reverse_sl_pct",
     "reverse_profit_pct", "reverse_fee_buffer_pct", "taker_fee_pct", "maker_fee_pct",
