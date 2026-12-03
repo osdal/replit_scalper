@@ -57,7 +57,6 @@ class Config:
     max_positions: int = 1            # Макс. одновременно открытых позиций (включая recovery). 0 = без лимита.
     max_positions_with_expired: int = 3  # Макс. открытых позиций включая протухшие (0 = без лимита).
     slot_release_minutes: int = 360   # Через N минут позиция перестаёт занимать слот max_positions (0 = никогда). НЕ закрывает позицию.
-    position_loss_pct: float = 5.0    # Закрыть позицию при её плавающем убытке >= N% депозита (live, 0 = выкл).
     total_loss_pct: float = 10.0      # Дневной стоп: net за день <= -N% баланса на начало дня (Europe/Kyiv), 0 = выкл.
     signal_cooldown_min: int = 0      # Кулдаун между сигналами на один символ в минутах (0 = выкл)
     rsi_period: int = 14              # RSI период (0 = выкл)
@@ -105,11 +104,6 @@ class Config:
                                            # sl = E_rev*(1+pct/100), reverse LONG sl = E_rev*(1-pct/100).
     reverse_chain_max: int = 10            # Макс. шагов reverse за цикл. 0 = БЕЗ ЛИМИТА (добавляем
                                             # ногу сколько нужно). step >= max → нет нового плеча, force-close.
-    reverse_cum_loss_pct: float = 0.0     # Принудительно закрыть цикл, если суммарный убыток
-                                            # (realized legs + текущий unrealized) >= этого % от референса.
-                                            # 0 = выкл.
-    reverse_cum_ref_deposit_usd: float = 0.0  # Референс для cumulative loss cap в USD.
-                                            # 0 = текущий equity/депозит автоматически.
     loss_streak_skip_enabled: bool = True  # False = НЕ пропускать сигналы после серии убытков
                                            # (skip:loss_streak_3/5/7).
     reverse_fee_buffer_pct: float = 0.0   # Опциональная ДОП. маржа к окну безубытка сверх явных комиссий:
@@ -118,11 +112,9 @@ class Config:
                                            # сайзинге, поэтому по умолчанию 0.0.
     # --- Экспериментальный режим цепочки (per-symbol, по умолчанию выкл) ------
     chain_mode: str = "off"               # "off" | "fee_addon_x2". "fee_addon_x2": позиция k+1 =
-                                           # 2 x |S_total_k| (кап max_position_notional_usd), TP = комиссии +
+                                           # 2 x |S_total_k| (без конфиг-капа), TP = комиссии +
                                            # addon на нотионал ПОЗИЦИИ + накопленный убыток цикла, SL = sl_pct.
     chain_max_depth: int = 5              # fee_addon_x2: макс. ГЛУБИНА цепочки (ног). 5 → шаги 0..4.
-    chain_loss_cap_usd: float = 0.0       # fee_addon_x2: лимит убытка цикла в USD на символ (вместо
-                                           # процента кошелька). 0 = использовать глобальный %-лимит.
     chain_addon_per_10usd: float = 0.02   # fee_addon_x2: addon USD на каждые $10 нотионала ПОЗИЦИИ
                                            # (0.02 → 0.2% позиции).
     atr_tp_multiplier: float = 2.0         # RR для ATR-стопов: TP = atr_tp_multiplier * SL (2.0 = RR 2:1)
@@ -224,9 +216,8 @@ HOT_RELOAD_FIELDS = frozenset({
     "slot_release_minutes", "position_loss_pct", "total_loss_pct",
     # Reverse-цепочка и комиссии.
     "reverse_chain_max", "reverse_breakeven_pct", "reverse_sl_pct",
-    "reverse_profit_pct", "reverse_fee_buffer_pct", "reverse_cum_loss_pct",
-    "reverse_cum_ref_deposit_usd", "taker_fee_pct", "maker_fee_pct",
-    "chain_mode", "chain_max_depth", "chain_loss_cap_usd", "chain_addon_per_10usd",
+    "reverse_profit_pct", "reverse_fee_buffer_pct", "taker_fee_pct", "maker_fee_pct",
+    "chain_mode", "chain_max_depth", "chain_addon_per_10usd",
     "exchange_sl_backstop_enabled", "exchange_sl_backstop_pct",
     # LLM-фильтр (влияет только на новые сигналы).
     "llm_enabled", "llm_mock", "llm_confidence_threshold", "llm_calls_per_min",

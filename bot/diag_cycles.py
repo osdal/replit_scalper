@@ -62,8 +62,8 @@ EXPIRED_MIN_PROFIT_MIN_USD = float(os.getenv("EXPIRED_MIN_PROFIT_MIN_USD") or "0
 EXPIRED_MIN_PROFIT_MAX_USD = float(os.getenv("EXPIRED_MIN_PROFIT_MAX_USD") or "0")
 def _resolve_cum_loss_pct() -> float:
     """Тот же источник, что у бота: data/global_limits_<env>.json →
-    max_position_loss_pct. env REVERSE_CUM_LOSS_PCT — только fallback: иначе
-    диагностика печатает 5% при реальном лимите 30% и вводит в заблуждение."""
+    max_position_loss_pct..env REVERSE_CUM_LOSS_PCT больше не используется —
+    единственный лимит убытка задаётся из дашборда в global_limits_<env>.json."""
     explicit = os.getenv("GLOBAL_LIMITS_FILE")
     env = (os.getenv("BOT_ENV") or "").strip().lower()
     if env not in ("live", "testnet"):
@@ -76,7 +76,7 @@ def _resolve_cum_loss_pct() -> float:
             return max(0.0, float(value))
     except Exception:
         pass
-    return max(0.0, float(os.getenv("REVERSE_CUM_LOSS_PCT") or "5"))
+    return 0.0
 
 
 CUM_LOSS_PCT = _resolve_cum_loss_pct()

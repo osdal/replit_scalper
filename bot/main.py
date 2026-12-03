@@ -137,8 +137,6 @@ _recovery_state = {}  # {symbol: {"chainId": int, "debtAmount": float, "is_recov
 # ног + текущий unrealized (со знаком). Как только суммарный убыток >= N% от
 # депозита ЦИКЛА — принудительно закрываем весь цикл (на бирже + в трекере).
 # Логика и подробности — bot/cum_loss_cap.py.
-_REVERSE_CUM_LOSS_PCT = float(os.getenv("REVERSE_CUM_LOSS_PCT") or "0")
-_REVERSE_CUM_REF_DEPOSIT_USD = float(os.getenv("REVERSE_CUM_REF_DEPOSIT_USD") or "0")
 # Как часто (сек) пересчитывать убыток на тиках. Каждый пересчёт — 1 REST к
 # позициям (реализованный net кэшируется до смены шага цепочки/30с).
 _REVERSE_CUM_LOSS_INTERVAL = float(os.getenv("REVERSE_CUM_LOSS_INTERVAL_SEC") or "1.0")
@@ -148,8 +146,8 @@ _REVERSE_CUM_LOSS_INTERVAL = float(os.getenv("REVERSE_CUM_LOSS_INTERVAL_SEC") or
 _CUM_CAP_REALIZED_TTL_SEC = float(os.getenv("CUM_CAP_REALIZED_TTL_SEC") or "60")
 _CUM_CAP_REALIZED_TTL_JITTER = float(os.getenv("CUM_CAP_REALIZED_TTL_JITTER") or "0.4")
 _CUM_CAP = CumLossCap(
-    pct=_REVERSE_CUM_LOSS_PCT,
-    fixed_ref_usd=_REVERSE_CUM_REF_DEPOSIT_USD,
+    pct=0.0,
+    fixed_ref_usd=0.0,
     interval_sec=_REVERSE_CUM_LOSS_INTERVAL,
     realized_ttl_sec=_CUM_CAP_REALIZED_TTL_SEC,
     realized_ttl_jitter=_CUM_CAP_REALIZED_TTL_JITTER,
@@ -161,7 +159,6 @@ _CUM_CAP = CumLossCap(
 # data/global_limits_<env>.json (поле max_position_loss_pct) — тот же файл, что
 # пишет API (POST /api/trading/global-limits), поэтому изменение из UI
 # применяется без рестарта ботов.
-# Fallback: env REVERSE_CUM_LOSS_PCT (старое поведение).
 _CUM_PCT_CACHE = {"ts": 0.0, "pct": None}
 _CUM_PCT_CACHE_SEC = 5.0
 
@@ -193,8 +190,6 @@ def _resolve_cum_loss_pct() -> float:
             pct = max(0.0, float(value))
     except Exception:
         pct = None
-    if pct is None:
-        pct = max(0.0, float(_REVERSE_CUM_LOSS_PCT))
     _CUM_PCT_CACHE["ts"] = now
     _CUM_PCT_CACHE["pct"] = pct
     return pct
@@ -1588,13 +1583,7 @@ async def _check_reverse_cum_loss(
     # Лимит убытка позиции — глобальный, читаем из файла (кэш 5с): изменение
     # из дашборда применяется без рестарта бота.
     _CUM_CAP.pct = _resolve_cum_loss_pct()
-    # fee_addon_x2: лимит убытка цикла в USD на символ вместо % кошелька.
-    # Порог в USD работает даже при глобальном pct=0.
-    _cfg = getattr(order_mgr, "cfg", None)
-    if _cfg is not None and chain_mode_x2(_cfg):
-        _CUM_CAP.usd_cap = float(getattr(_cfg, "chain_loss_cap_usd", 0.0) or 0.0)
-    else:
-        _CUM_CAP.usd_cap = 0.0
+    _CUM_CAP.usd_cap = 0.0
     if not _CUM_CAP.enabled:
         return False
     pos = tracker.position
@@ -1623,10 +1612,7 @@ async def _backstop_chain_cum_cap(
     """
     try:
         _CUM_CAP.pct = _resolve_cum_loss_pct()
-        if chain_mode_x2(cfg):
-            _CUM_CAP.usd_cap = float(getattr(cfg, "chain_loss_cap_usd", 0.0) or 0.0)
-        else:
-            _CUM_CAP.usd_cap = 0.0
+        _CUM_CAP.usd_cap = 0.0
         if not _CUM_CAP.enabled:
             return False
         snap = await _CUM_CAP.evaluate(
@@ -5695,11 +5681,6 @@ async def _run_live_or_paper(
                 pass
 
 
-if __name__ == "__main__":
-    asyncio.run(main())
-
-
-
 def _apply_preset_atr_sl_tp(cfg, signal) -> bool:
     """Per-preset/ATR переопределение SL/TP перед open_position.
 
@@ -5737,3 +5718,7 @@ def _apply_preset_atr_sl_tp(cfg, signal) -> bool:
         signal.tp1_price = round(signal.entry_price - tp_dist, 8)
         signal.tp2_price = round(signal.entry_price - tp2_dist, 8)
     return True
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

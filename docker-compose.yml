@@ -88,12 +88,6 @@ services:
       - DASHBOARD_API_URL=http://localhost:5000/api
       # Релей сигналов testnet -> live уходит на соседний контейнер.
       - SIGNAL_RELAY_URL=http://api-live:5000/api
-      # Cumulative loss cap для reverse-цепочки (0 = выкл).
-      # Fallback лимита убытка позиции. Рабочее значение — в
-      # data/global_limits_<env>.json (поле max_position_loss_pct), его пишет
-      # дашборд (POST /api/trading/global-limits).
-      - REVERSE_CUM_LOSS_PCT=20
-      - REVERSE_CUM_REF_DEPOSIT_USD=0
       # Освобождение слота max_positions: позиция старше 6 ч (360 мин) больше не
       # занимает слот, но продолжает жить и закрывается по TP / минимальному плюсу
       # (120 мин, `expired_after_minutes`) / 5% cap. Значение по умолчанию для
@@ -226,12 +220,6 @@ services:
       - DAILY_LOSS_AUTO_RESTART=true
       - LIVE_DAILY_LOSS_LIMIT_PCT=10
       - DEPOSIT_USD=10
-      # Cumulative loss cap для reverse-цепочки (0 = выкл).
-      # Fallback лимита убытка позиции. Рабочее значение — в
-      # data/global_limits_<env>.json (поле max_position_loss_pct), его пишет
-      # дашборд (POST /api/trading/global-limits).
-      - REVERSE_CUM_LOSS_PCT=20
-      - REVERSE_CUM_REF_DEPOSIT_USD=0
       # Reverse step doubling (testnet-like): удваивание цели на каждом шаге цепочки.
       - REVERSE_STEP_DOUBLING=true
       # Binance rate-limit gate (общий файл с testnet через volume).
