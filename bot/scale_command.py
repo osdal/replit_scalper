@@ -182,6 +182,13 @@ def _compute_targets(
     else:
         new_bs = new_sl * (1 + bs_pct / 100.0)
 
+    # --- Убыток при достижении нового SL ---
+    # По текущей ноге: PnL = (SL - entry) * qty * sign (без комиссии закрытия).
+    # По позиции: реализованный PnL прошлых ног цикла + PnL текущей ноги.
+    sign = 1.0 if direction == "LONG" else -1.0
+    leg_pnl_at_sl = (new_sl - entry) * qty * sign
+    position_pnl_at_sl = float(net_realized or 0.0) + leg_pnl_at_sl
+
     return {
         "new_sl": new_sl,
         "new_bs": new_bs,
@@ -190,6 +197,8 @@ def _compute_targets(
         # Фактический риск при НОВОМ стопе (после возможного прижатия к цене):
         # именно его пользователь увидит в таблице, чтобы сравнивать с текущим.
         "actual_risk_usd": abs(qty * (new_sl - entry)),
+        "leg_pnl_at_sl": leg_pnl_at_sl,
+        "position_pnl_at_sl": position_pnl_at_sl,
         "bs_pct": bs_pct,
     }
 
@@ -246,7 +255,7 @@ async def _snapshot(order_mgr, tracker, cfg, cum_cap) -> dict:
         if nr is not None:
             net_realized = float(nr)
     except Exception:
-        net_realized = 0.0
+        net_realized = float(getattr(pos, "reversed_from_pnl", 0.0) or 0.0)
 
     try:
         wallet = float(await order_mgr.get_balance("live", force=True))
@@ -291,6 +300,14 @@ def _before_view(snap: dict) -> dict:
     sl = float(pos.sl_price or 0)
     tp = float(pos.tp1_price or pos.tp2_price or 0)
     risk = abs(snap["qty"] * (sl - snap["entry"])) if sl > 0 else None
+    sign = 1.0 if snap["direction"] == "LONG" else -1.0
+    leg_pnl_at_sl = (
+        (sl - snap["entry"]) * snap["qty"] * sign if sl > 0 else None
+    )
+    position_pnl_at_sl = (
+        snap["net_realized"] + leg_pnl_at_sl
+        if leg_pnl_at_sl is not None else None
+    )
     return {
         "direction": snap["direction"],
         "is_reverse": bool(getattr(pos, "is_reverse", False)),
@@ -302,6 +319,11 @@ def _before_view(snap: dict) -> dict:
         "sl_backstop": _round(snap.get("live_backstop") or 0, 10) or None,
         "tp": _round(tp, 10),
         "risk_usd": _round(risk, 4) if risk is not None else None,
+        "leg_loss_usd": _round(leg_pnl_at_sl, 4) if leg_pnl_at_sl is not None else None,
+        "position_loss_usd": (
+            _round(position_pnl_at_sl, 4)
+            if position_pnl_at_sl is not None else None
+        ),
         "upnl": _round(snap["upnl"], 4),
         "cycle_pnl": _round(snap["cycle_pnl"], 4),
         "wallet": _round(snap["wallet"], 4),
@@ -393,6 +415,8 @@ async def _build_plan(order_mgr, tracker, cfg, cum_cap, add_usdt: float) -> dict
         "new_sl_backstop": _round(new_bs, 10),
         "new_tp": _round(new_tp, 10),
         "new_risk_usd": _round(t["actual_risk_usd"], 4),
+        "new_leg_loss_usd": _round(t["leg_pnl_at_sl"], 4),
+        "new_position_loss_usd": _round(t["position_pnl_at_sl"], 4),
         "new_sl_dist_pct": sl_dist,
         "new_tp_dist_pct": _pct_dist(new_tp, mark),
         "new_cap_dist_pct": _pct_dist(mark - cap_left_new / new_qty, mark)
@@ -589,6 +613,8 @@ async def _execute(order_mgr, tracker, cfg, cum_cap, log, add_usdt: float) -> di
         "sl_backstop": _round(t["new_bs"], 10),
         "tp": _round(new_tp, 10),
         "risk_usd": _round(t["actual_risk_usd"], 4),
+        "leg_loss_usd": _round(t["leg_pnl_at_sl"], 4),
+        "position_loss_usd": _round(t["position_pnl_at_sl"], 4),
         "filled_qty": _round(filled, 8),
         "vwap": _round(vwap, 10),
         "chunks": chunks,

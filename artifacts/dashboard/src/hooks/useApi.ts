@@ -507,6 +507,8 @@ export interface ScaleLevelView {
   sl_backstop?: number | null;
   tp?: number;
   risk_usd?: number | null;
+  leg_loss_usd?: number | null;
+  position_loss_usd?: number | null;
   upnl?: number;
   cycle_pnl?: number;
   wallet?: number;
@@ -530,6 +532,8 @@ export interface ScalePlanView {
   new_sl_backstop?: number;
   new_tp?: number;
   new_risk_usd?: number;
+  new_leg_loss_usd?: number;
+  new_position_loss_usd?: number;
   new_sl_dist_pct?: number | null;
   new_tp_dist_pct?: number | null;
   new_cap_dist_pct?: number | null;
@@ -544,6 +548,8 @@ export interface ScaleAfterView {
   sl_backstop?: number;
   tp?: number;
   risk_usd?: number;
+  leg_loss_usd?: number;
+  position_loss_usd?: number;
   filled_qty?: number;
   vwap?: number;
   chunks?: number;

@@ -695,6 +695,11 @@ function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => voi
   const after = done?.after;
   const warnings = done?.warnings ?? preview?.warnings ?? [];
 
+  // Денежный формат со знаком: отрицательное — убыток (красным в UI не красим,
+  // чтобы не перегружать таблицу, но минус явно виден).
+  const usd = (v?: number | null) =>
+    v == null ? "—" : `${v < 0 ? "−" : ""}$${fmt(Math.abs(v), 2)}`;
+
   const rows: [string, string, string][] = before && plan ? [
     ["Средний вход", `$${fmtPrice(before.entry)}`, `$${fmtPrice(plan.new_entry)}`],
     ["Объём", `${before.qty ?? "—"}`, `${plan.new_qty ?? "—"}`],
@@ -703,7 +708,8 @@ function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => voi
     ["Тейк-профит (TP)", `$${fmtPrice(before.tp)}`, `$${fmtPrice(plan.new_tp)}`],
     ["До SL", before.sl_dist_pct != null ? `${before.sl_dist_pct}%` : "—", plan.new_sl_dist_pct != null ? `${plan.new_sl_dist_pct}%` : "—"],
     ["До TP", before.tp_dist_pct != null ? `${before.tp_dist_pct}%` : "—", plan.new_tp_dist_pct != null ? `${plan.new_tp_dist_pct}%` : "—"],
-    ["Риск в стопе, $", before.risk_usd != null ? `$${fmt(before.risk_usd, 2)}` : "—", plan.new_risk_usd != null ? `$${fmt(plan.new_risk_usd, 2)}` : "—"],
+    ["Убыток текущей ноги при SL, $", usd(before.leg_loss_usd), usd(plan.new_leg_loss_usd)],
+    ["Убыток по позиции при SL, $", usd(before.position_loss_usd), usd(plan.new_position_loss_usd)],
     ["До лимита убытка", before.cap_dist_pct != null ? `${before.cap_dist_pct}%` : "—", plan.new_cap_dist_pct != null ? `${plan.new_cap_dist_pct}%` : "—"],
   ] : [];
 
@@ -810,6 +816,7 @@ function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => voi
               Объём {after.qty}, вход ${fmtPrice(after.entry)}, SL ${fmtPrice(after.sl)}, TP ${fmtPrice(after.tp)}.
               {" "}Исполнено {after.filled_qty} @ ${fmtPrice(after.vwap)}.
               {" "}TP {after.tp_placed ? "поставлен" : "не поставлен (см. лог бота)"}.
+              {" "}При SL: нога {usd(after.leg_loss_usd)}, позиция {usd(after.position_loss_usd)}.
             </div>
           )}
         </div>
