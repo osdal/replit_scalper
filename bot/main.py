@@ -2393,12 +2393,6 @@ async def _run_live_or_paper(
     tracker   = PositionTracker(cfg, log, reporter=reporter, order_mgr=order_mgr, notifier=notifier)
     handler   = SignalHandler(cfg, log)
 
-    # Мягкая остановка (Stop в дашборде): API выставляет stop_requested, watcher
-    # ниже поднимает этот флаг. Он объявлен заранее, потому что его читает также
-    # process_hit — чтобы после запроса остановки НЕ открывать новые reverse-ноги.
-    _stop_requested = False
-    _stop_requested_since = 0.0
-
     # Горячее перечитывание конфига: дашборд пишет правки в config_<symbol>.yaml,
     # бот применяет их без рестарта. open_position() перечитывает файл перед
     # каждым входом (гарантия для сайзинга), а этот watcher — чтобы лимиты
@@ -2888,7 +2882,7 @@ async def _run_live_or_paper(
             # Если reverse-нога закрылась по TP1, но суммарный PnL цикла всё ещё
             # в минусе и цепочка не достигла лимита шагов — открываем следующую
             # ногу реверса вместо окончательного закрытия цикла.
-            if pos.is_reverse and pnl < 0 and not _stop_requested:
+            if pos.is_reverse and pnl < 0:
                 chain_step = int(getattr(pos, "reverse_chain_step", 0) or 0)
                 chain_max = chain_max_steps(cfg)
                 if chain_max > 0 and chain_step < chain_max:
@@ -3148,13 +3142,8 @@ async def _run_live_or_paper(
             orig_qty = pos.remaining_qty
             orig_sl = pos.sl_price
             orig_trade_id = getattr(tracker, "_trade_id", None)
-            if _stop_requested:
-                log.info(
-                    "[STOP] graceful stop — reverse disabled; "
-                    "closing current leg"
-                )
 
-            if pos.is_reverse and not is_rejected and not _stop_requested:
+            if pos.is_reverse and not is_rejected:
                 # ================= REVERSE CHAIN =================
                 # Виртуальный SL обратной ноги сработал (рынок пошёл назад):
                 # пробуем ещё один разворот к исходной стороне, сайзя ВСЮ
@@ -3517,7 +3506,7 @@ async def _run_live_or_paper(
             # "rate_limit" мог бы отложить SL там, где reverse вообще не пытались
             # открыть (is_rejected / recovery).
             order_mgr.last_reverse_skip_reason = None
-            if not is_rejected and not pos.is_recovery and not _stop_requested:
+            if not is_rejected and not pos.is_recovery:
                 # Снимаем TP-ордера исходной позиции (SL на бирже не выставляется),
                 # чтобы они не сработали и не закрыли позицию до разворота.
                 try:
@@ -3964,13 +3953,7 @@ async def _run_live_or_paper(
                                 _continue_chain = bool(
                                     pos.is_reverse and closed_by == "backstop"
                                     and hit_type == "SL" and not is_rejected
-                                    and not _stop_requested
                                 )
-                                if _stop_requested and pos.is_reverse and closed_by == "backstop":
-                                    log.info(
-                                        "[STOP] graceful stop — backstop chain leg skipped; "
-                                        "cycle finalized"
-                                    )
                                 if pos.is_reverse and not _continue_chain:
                                     await tracker.refinalize_cycle_after_flat(
                                         getattr(tracker, "_last_reverse_reason", None)
@@ -4893,10 +4876,13 @@ async def _run_live_or_paper(
     watchdog_task = asyncio.create_task(_watchdog())
 
     # Мягкая остановка (Stop в дашборде): API выставляет stop_requested, бот
-    # перестаёт открывать новые позиции (включая reverse-ноги), доводит текущую
-    # до TP/SL и выходит ТОЛЬКО когда станет флэт. Таймаут удалён: для live это
-    # опасно — позиция остаётся без управления. Kill-кнопка по-прежнему убивает
-    # процесс жёстко. Сам флаг объявлен в начале _run_live_or_paper.
+    # перестаёт открывать новые позиции, доводит текущую по своей логике
+    # (TP/SL/reverse) и выходит ТОЛЬКО когда станет флэт. Таймаут удалён:
+    # для live это опасно — позиция остаётся без управления. Kill-кнопка
+    # по-прежнему убивает процесс жёстко.
+    _stop_requested = False
+    _stop_requested_since = 0.0
+
     async def _graceful_stop_watcher():
         nonlocal _stop_requested, _stop_requested_since
         while not shutdown_event.is_set():
