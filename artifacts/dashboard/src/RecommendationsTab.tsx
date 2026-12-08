@@ -195,7 +195,7 @@ export default function RecommendationsTab({ indicators, bots, loading }: Props)
             </label>
           </div>
           <div className="text-xs text-zinc-500">
-            ATR14% и EMA20 считаются по {indicators[0]?.timeframe ?? "5m"} klines, кэш ~2 мин
+            ATR14% и EMA20 считаются по 4h klines, кэш ~2 мин
           </div>
         </div>
 

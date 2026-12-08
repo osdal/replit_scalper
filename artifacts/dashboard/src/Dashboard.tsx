@@ -1442,10 +1442,12 @@ export default function Dashboard() {
   }, [load]);
 
   // ── Рекомендательные ATR/EMA20 ────────────────────────────────────────────
-  // Считаются на API-сервере по klines Binance с кэшем ~2 мин. Это только
-  // отображение: торговая логика ботов не меняется.
+  // Считаются на API-сервере по klines Binance с кэшем ~2 мин. Всегда по 4h
+  // свечам (независимо от рабочего таймфрейма бота), чтобы рекомендации были
+  // сопоставимы между символами. Это только отображение: торговая логика
+  // ботов не меняется.
   const indicatorKey = useMemo(() => {
-    const pairs = bots.map((b) => `${b.symbol}:${b.timeframe || "5m"}`);
+    const pairs = bots.map((b) => `${b.symbol}:4h`);
     return [...new Set(pairs)].sort().join("|");
   }, [bots]);
 
@@ -1458,16 +1460,12 @@ export default function Dashboard() {
     let cancelled = false;
     const fetchAll = async () => {
       setIndicatorsLoading(true);
-      // Группируем по рабочему таймфрейму бота — индикаторы считаются на нём.
-      const groups = new Map<string, Set<string>>();
-      for (const b of bots) {
-        const tf = b.timeframe || "5m";
-        if (!groups.has(tf)) groups.set(tf, new Set());
-        groups.get(tf)!.add(b.symbol);
-      }
+      // Индикаторы для рекомендаций считаются на 4h свечах для всех символов.
+      const tf = "4h";
+      const symbols = bots.map((b) => b.symbol);
       const results = await Promise.all(
-        [...groups.entries()].map(([tf, set]) =>
-          fetchIndicators([...set], tf).catch(() => null)
+        [tf].map((t) =>
+          fetchIndicators(symbols, t).catch(() => null)
         )
       );
       if (cancelled) return;
