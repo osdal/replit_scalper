@@ -524,6 +524,8 @@ export interface ScaleLevelView {
 export interface ScalePlanView {
   add_usdt?: number;
   add_qty?: number;
+  reduce_usdt?: number;
+  reduce_qty?: number;
   fill_price_est?: number;
   margin_usd?: number;
   new_qty?: number;
@@ -572,23 +574,36 @@ export interface ScaleResult {
 }
 
 async function scaleRequest(
-  action: "preview" | "execute",
+  action: "preview" | "execute" | "reduce_preview" | "reduce_execute",
   symbol: string,
   addUsdt: number,
+  reduceUsdt: number,
 ): Promise<ScaleResult> {
   return apiFetch(`${SCALE_API}/${action}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ symbol, add_usdt: addUsdt }),
+    body: JSON.stringify({
+      symbol,
+      add_usdt: addUsdt,
+      reduce_usdt: reduceUsdt,
+    }),
     // preview — быстрый расчёт; execute включает MARKET-ордер и постановку TP/SL.
-    timeoutMs: action === "preview" ? 35000 : 130000,
+    timeoutMs: action === "preview" || action === "reduce_preview" ? 35000 : 130000,
   });
 }
 
 export function scalePreview(symbol: string, addUsdt: number): Promise<ScaleResult> {
-  return scaleRequest("preview", symbol, addUsdt);
+  return scaleRequest("preview", symbol, addUsdt, 0);
 }
 
 export function scaleExecute(symbol: string, addUsdt: number): Promise<ScaleResult> {
-  return scaleRequest("execute", symbol, addUsdt);
+  return scaleRequest("execute", symbol, addUsdt, 0);
+}
+
+export function scaleReducePreview(symbol: string, reduceUsdt: number): Promise<ScaleResult> {
+  return scaleRequest("reduce_preview", symbol, 0, reduceUsdt);
+}
+
+export function scaleReduceExecute(symbol: string, reduceUsdt: number): Promise<ScaleResult> {
+  return scaleRequest("reduce_execute", symbol, 0, reduceUsdt);
 }

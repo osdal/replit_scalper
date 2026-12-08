@@ -4,7 +4,7 @@ import RecoveryTab from "./RecoveryTab";
 import LivePanel from "./LivePanel";
 import OpsControl from "./OpsControl";
 import { fmtKyiv, fmtKyivTime } from "./lib/kyivTime";
-import { fetchBots, fetchTrades, fetchStats, fetchDrawdown, fetchOpenTradesCount, startBot, stopBot, killBot, deleteBot, syncBinance, runBacktest, clearTrades, refreshBots, stopAllBots, clearRecoveryChains, healthz, updateConfig, closeAllAndReset, internalMe, internalStatement, internalTopUp, registrationUsers, registrationStats, registrationSetStatus, registrationDeleteUser, registrationSettings, registrationSetGift, internalClientDetail, internalSetBalance, internalSaveKeys, internalDeleteKeys, fetchPositions, type PositionView, type ClientDetail, type RegisteredUser, type RegistrationStats, scalePreview, scaleExecute, type ScaleResult } from "./hooks/useApi";
+import { fetchBots, fetchTrades, fetchStats, fetchDrawdown, fetchOpenTradesCount, startBot, stopBot, killBot, deleteBot, syncBinance, runBacktest, clearTrades, refreshBots, stopAllBots, clearRecoveryChains, healthz, updateConfig, closeAllAndReset, internalMe, internalStatement, internalTopUp, registrationUsers, registrationStats, registrationSetStatus, registrationDeleteUser, registrationSettings, registrationSetGift, internalClientDetail, internalSetBalance, internalSaveKeys, internalDeleteKeys, fetchPositions, type PositionView, type ClientDetail, type RegisteredUser, type RegistrationStats, scalePreview, scaleExecute, scaleReducePreview, scaleReduceExecute, type ScaleResult } from "./hooks/useApi";
 import { Card, CardContent, CardHeader, CardTitle } from "./components/ui/card";
 import { Badge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
@@ -645,13 +645,14 @@ function grossPnl(t: Trade): number | null {
   return t.pnl == null ? null : t.pnl + (t.commission ?? 0);
 }
 
-// Модалка «Добавить объём». Обязательный двухшаговый сценарий:
+// Модалка «Добавить/убавить объём». Обязательный двухшаговый сценарий:
 //   1) «Пересчитать» — preview: бот считает новые SL/TP, НЕ трогая биржу;
 //   2) «Отправить» — execute: реальный MARKET + переустановка TP/backstop.
 // Пока не нажали «Пересчитать», отправить нельзя — так исключаем слепую
 // операцию с объёмом, который пользователь не видел в новых уровнях.
 function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => void }) {
   const [amount, setAmount] = useState("");
+  const [mode, setMode] = useState<"add" | "reduce">("add");
   const [preview, setPreview] = useState<ScaleResult | null>(null);
   const [done, setDone] = useState<ScaleResult | null>(null);
   const [busy, setBusy] = useState<"preview" | "execute" | null>(null);
@@ -659,6 +660,7 @@ function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => voi
 
   const amountNum = Number(amount);
   const amountValid = Number.isFinite(amountNum) && amountNum > 0;
+  const isReduce = mode === "reduce";
 
   const resetCalc = () => { setPreview(null); setDone(null); setError(null); };
 
@@ -666,7 +668,9 @@ function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => voi
     if (!amountValid) { setError("Введите сумму больше 0"); return; }
     setBusy("preview"); setError(null); setPreview(null); setDone(null);
     try {
-      const r = await scalePreview(trade.symbol, amountNum);
+      const r = isReduce
+        ? await scaleReducePreview(trade.symbol, amountNum)
+        : await scalePreview(trade.symbol, amountNum);
       if (!r.ok) setError(r.error || "Не удалось пересчитать");
       else setPreview(r);
     } catch (e) {
@@ -680,7 +684,9 @@ function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => voi
     if (!preview || !amountValid) return;
     setBusy("execute"); setError(null);
     try {
-      const r = await scaleExecute(trade.symbol, amountNum);
+      const r = isReduce
+        ? await scaleReduceExecute(trade.symbol, amountNum)
+        : await scaleExecute(trade.symbol, amountNum);
       if (!r.ok) setError(r.error || "Не удалось выполнить");
       else setDone(r);
     } catch (e) {
@@ -694,6 +700,8 @@ function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => voi
   const plan = preview?.plan;
   const after = done?.after;
   const warnings = done?.warnings ?? preview?.warnings ?? [];
+
+  const afterLabel = isReduce ? "После убавления" : "После добавки";
 
   // Денежный формат со знаком: отрицательное — убыток (красным в UI не красим,
   // чтобы не перегружать таблицу, но минус явно виден).
@@ -721,7 +729,9 @@ function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => voi
       >
         <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
           <div>
-            <h3 className="text-base font-semibold text-zinc-100">Добавить объём · {trade.symbol}</h3>
+            <h3 className="text-base font-semibold text-zinc-100">
+              {isReduce ? "Уменьшить объём" : "Добавить объём"} · {trade.symbol}
+            </h3>
             <p className="text-xs text-zinc-500">
               {trade.direction} · текущий вход ${fmtPrice(trade.entry_price)} · объём {trade.qty}
             </p>
@@ -731,13 +741,32 @@ function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => voi
 
         <div className="space-y-4 p-5">
           <div className="space-y-2">
-            <label className="text-xs text-zinc-400">Сумма добавки, USDT (это размер позиции, не маржа)</label>
+            <div className="flex items-center gap-2">
+              <label className="text-xs text-zinc-400">Режим:</label>
+              <div className="inline-flex items-center border border-zinc-700 rounded-md bg-zinc-950">
+                <button
+                  onClick={() => { setMode("add"); resetCalc(); }}
+                  className={`px-3 py-1 text-xs text-zinc-300 transition-colors ${
+                    isReduce ? "text-zinc-500 bg-zinc-900" : "bg-emerald-900/20 text-emerald-300"
+                  }`}
+                >Добавить</button>
+                <button
+                  onClick={() => { setMode("reduce"); resetCalc(); }}
+                  className={`px-3 py-1 text-xs text-zinc-300 transition-colors ${
+                    isReduce ? "bg-emerald-900/20 text-emerald-300" : "text-zinc-500 bg-zinc-900"
+                  }`}
+                >Уменьшить</button>
+              </div>
+            </div>
+            <label className="text-xs text-zinc-400">
+              Сумма {isReduce ? "убавления" : "добавки"}, USDT (это размер позиции, не маржа)
+            </label>
             <div className="flex flex-col gap-2 sm:flex-row">
               <input
                 type="number"
                 min="0"
                 step="0.01"
-                placeholder="например 5"
+                placeholder={isReduce ? "например 10" : "например 5"}
                 value={amount}
                 onChange={(e) => { setAmount(e.target.value); resetCalc(); }}
                 className="rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-sky-500 focus:outline-none sm:w-48"
@@ -749,6 +778,7 @@ function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => voi
             </div>
             <p className="text-[11px] text-zinc-500">
               Сначала «Пересчитать» — увидите новые SL/TP и расстояние до цены. Кнопка отправки появится только после расчёта.
+              {isReduce && " Остаток позиции должен остаться больше 0."}
             </p>
           </div>
 
@@ -763,7 +793,7 @@ function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => voi
                   <tr className="border-b border-zinc-800 text-xs text-zinc-500">
                     <th className="px-3 py-2 text-left">Параметр</th>
                     <th className="px-3 py-2 text-right">Сейчас</th>
-                    <th className="px-3 py-2 text-right">После добавки</th>
+                    <th className="px-3 py-2 text-right">{afterLabel}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -793,8 +823,9 @@ function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => voi
           {preview && !done && (
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="text-xs text-zinc-500">
-                Нужно маржи ≈ <span className="font-mono text-zinc-300">${fmt(plan?.margin_usd, 2)}</span>
-                {" "}· нотионал после ≈ <span className="font-mono text-zinc-300">${fmt(plan?.new_notional_usd, 2)}</span>
+                {isReduce
+                  ? `Освободится маржи ≈ ${fmt(plan?.margin_usd ?? 0, 2)} · нотионал после ≈ ${fmt(plan?.new_notional_usd, 2)}`
+                  : `Нужно маржи ≈ <span className="font-mono text-zinc-300">${fmt(plan?.margin_usd, 2)}</span> · нотионал после ≈ <span className="font-mono text-zinc-300">${fmt(plan?.new_notional_usd, 2)}</span>`}
               </div>
               <Button
                 size="sm"
@@ -803,7 +834,7 @@ function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => voi
                 className="bg-emerald-600 text-white hover:bg-emerald-500"
               >
                 {busy === "execute" ? <RefreshCw className="w-4 h-4 mr-1.5 animate-spin" /> : <Zap className="w-4 h-4 mr-1.5" />}
-                Отправить на биржу
+                {isReduce ? "Уменьшить на биржу" : "Отправить на биржу"}
               </Button>
             </div>
           )}
@@ -813,7 +844,9 @@ function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => voi
               <div className="mb-1 flex items-center gap-1 font-semibold">
                 <CheckCircle2 className="h-3.5 w-3.5" /> Готово
               </div>
-              Объём {after.qty}, вход ${fmtPrice(after.entry)}, SL ${fmtPrice(after.sl)}, TP ${fmtPrice(after.tp)}.
+              {isReduce
+                ? `Объём уменьшен с ${before?.qty ?? "??"} до ${after.qty}, вход ${fmtPrice(after.entry)}, SL ${fmtPrice(after.sl)}, TP ${fmtPrice(after.tp)}.`
+                : `Объём ${after.qty}, вход ${fmtPrice(after.entry)}, SL ${fmtPrice(after.sl)}, TP ${fmtPrice(after.tp)}.`}
               {" "}Исполнено {after.filled_qty} @ ${fmtPrice(after.vwap)}.
               {" "}TP {after.tp_placed ? "поставлен" : "не поставлен (см. лог бота)"}.
               {" "}При SL: нога {usd(after.leg_loss_usd)}, позиция {usd(after.position_loss_usd)}.

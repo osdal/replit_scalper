@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Сервис «Добавить объём» — мост между дашбордом и процессом бота.
+"""Сервис «Добавить/убавить объём» — мост между дашбордом и процессом бота.
 
 Зачем отдельный сервис, а не правка state-файла снаружи:
 уровни (SL/TP/объём) и позиция живут в ПАМЯТИ процесса бота. Внешний скрипт
@@ -12,8 +12,10 @@
     data/scale_cmd/<SYMBOL>.result.json  — ответ бота (id совпадает с командой)
 
 Эндпоинты (наружу отдаёт Caddy по пути /scale-api/*, за Basic auth сайта):
-    POST /preview  {"symbol":"ADAUSDT","add_usdt":5}  — только расчёт, без биржи
-    POST /execute  {"symbol":"ADAUSDT","add_usdt":5}  — реальная операция
+    POST /preview  {"symbol":"ADAUSDT","add_usdt":5}        — только расчёт добавки
+    POST /execute  {"symbol":"ADAUSDT","add_usdt":5}        — реальная операция добавки
+    POST /preview  {"symbol":"ADAUSDT","reduce_usdt":10}    — только расчёт убавления
+    POST /execute  {"symbol":"ADAUSDT","reduce_usdt":10}    — реальная операция убавления
     GET  /health
 
 Только стандартная библиотека Python — не требует зависимостей и пересборки
@@ -82,7 +84,8 @@ def _remove(path: str) -> None:
         pass
 
 
-def _send_command(action: str, symbol: str, add_usdt: float, timeout: float) -> dict:
+def _send_command(action: str, symbol: str, add_usdt: float, reduce_usdt: float,
+                  timeout: float) -> dict:
     os.makedirs(CMD_DIR, exist_ok=True)
     cmd_id = uuid.uuid4().hex
     cmd_path = os.path.join(CMD_DIR, f"{symbol}.json")
@@ -96,10 +99,12 @@ def _send_command(action: str, symbol: str, add_usdt: float, timeout: float) -> 
         "symbol": symbol,
         "action": action,
         "add_usdt": add_usdt,
+        "reduce_usdt": reduce_usdt,
         "ts": int(time.time()),
     }
     _atomic_write(cmd_path, payload)
-    _log(f"command written | {symbol} {action} add_usdt={add_usdt} id={cmd_id}")
+    _log(f"command written | {symbol} {action} add_usdt={add_usdt} "
+         f"reduce_usdt={reduce_usdt} id={cmd_id}")
 
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -172,23 +177,48 @@ class Handler(BaseHTTPRequestHandler):
         if not SYMBOL_RE.match(symbol):
             self._send(400, {"ok": False, "error": "invalid symbol"})
             return
+
         try:
-            add_usdt = float(data.get("add_usdt"))
+            add_usdt = float(data.get("add_usdt") or 0)
         except (TypeError, ValueError):
             self._send(400, {"ok": False, "error": "add_usdt must be a number"})
             return
-        if not (add_usdt > 0) or add_usdt > MAX_ADD_USDT:
-            self._send(400, {
-                "ok": False,
-                "error": f"add_usdt должен быть в диапазоне (0, {MAX_ADD_USDT:g}]",
-            })
+        try:
+            reduce_usdt = float(data.get("reduce_usdt") or 0)
+        except (TypeError, ValueError):
+            self._send(400, {"ok": False, "error": "reduce_usdt must be a number"})
             return
 
-        action = path.lstrip("/")
-        timeout = PREVIEW_TIMEOUT_SEC if action == "preview" else EXECUTE_TIMEOUT_SEC
+        # Ровно одно из полей должно быть > 0.
+        if reduce_usdt > 0:
+            if add_usdt > 0:
+                self._send(400, {
+                    "ok": False,
+                    "error": "укажите только add_usdt или только reduce_usdt, не оба",
+                })
+                return
+            if not (reduce_usdt <= MAX_ADD_USDT):
+                self._send(400, {
+                    "ok": False,
+                    "error": f"reduce_usdt должен быть в диапазоне (0, {MAX_ADD_USDT:g}]",
+                })
+                return
+            action = f"reduce_{path.lstrip('/')}"
+            amount_usdt = reduce_usdt
+        else:
+            if not (add_usdt > 0) or add_usdt > MAX_ADD_USDT:
+                self._send(400, {
+                    "ok": False,
+                    "error": f"add_usdt должен быть в диапазоне (0, {MAX_ADD_USDT:g}]",
+                })
+                return
+            action = path.lstrip("/")
+            amount_usdt = add_usdt
+
+        timeout = PREVIEW_TIMEOUT_SEC if action.endswith("preview") else EXECUTE_TIMEOUT_SEC
         try:
             with _lock_for(symbol):
-                result = _send_command(action, symbol, add_usdt, timeout)
+                result = _send_command(action, symbol, add_usdt, reduce_usdt, timeout)
         except Exception as e:  # noqa: BLE001
             _log(f"dispatch error | {symbol} {action}: {e!r}")
             self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
