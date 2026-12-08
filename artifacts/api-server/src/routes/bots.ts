@@ -875,8 +875,6 @@ export async function reloadConfigsFromYaml(): Promise<void> {
       position_size_usd: (raw.position_size_usd as number) || 0,
       position_size_pct: (raw.position_size_pct as number) ?? 1,
       reverse_chain_max: (raw.reverse_chain_max as number) ?? 10,
-      max_position_notional_usd: (raw.max_position_notional_usd as number) || 0,
-      max_position_pct_equity: (raw.max_position_pct_equity as number) || 0,
       updated_at:       new Date().toISOString(),
     };
     if (existing) {

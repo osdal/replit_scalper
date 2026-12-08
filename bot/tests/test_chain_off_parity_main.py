@@ -33,7 +33,7 @@ CFG = SimpleNamespace(
     atr_tp_multiplier=2.0, atr_tp_multiplier_long=None, atr_tp_multiplier_short=None,
     atr_tp2_multiplier=0.0, reverse_breakeven_pct=0.5, reverse_fee_buffer_pct=0.0,
     reverse_profit_pct=0.1, taker_fee_pct=0.05, maker_fee_pct=0.02,
-    max_position_notional_usd=50.0, chain_addon_per_10usd=0.02,
+    chain_addon_per_10usd=0.02,
     chain_mode="off", chain_max_depth=5, mode="live",
 )
 

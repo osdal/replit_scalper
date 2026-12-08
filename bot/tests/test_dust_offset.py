@@ -54,9 +54,6 @@ def make_om(client, fixed_qty=2.0, min_notional=5.0):
     async def balance(mode=None, force=False):
         return 100.0
 
-    async def no_cap():
-        return 0.0
-
     async def no_lev():
         return None
 
@@ -75,7 +72,6 @@ def make_om(client, fixed_qty=2.0, min_notional=5.0):
         placed.update(kw)
 
     om.get_balance = balance
-    om._notional_cap_usd = no_cap
     om._set_leverage = no_lev
     om._get_fill_price = fill
     om._get_real_position_qty = real_qty

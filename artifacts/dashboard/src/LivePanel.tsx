@@ -98,7 +98,6 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
   const [pcts, setPcts] = useState<Record<string, string>>({});
   const [expiredMins, setExpiredMins] = useState<Record<string, string>>({});
   const [slotRelease, setSlotRelease] = useState<Record<string, string>>({});
-  const [totalLossPct, setTotalLossPct] = useState<Record<string, string>>({});
   const [loss, setLoss] = useState<Awaited<ReturnType<typeof fetchDailyLoss>> | null>(null);
   const [dd, setDd] = useState<{ drawdown_pct: number; threshold_pct: number; equity: number; reference: number; enabled: boolean } | null>(null);
   const [relay, setRelay] = useState<{ pending: number; consumed: number; skipped: number; last: any | null } | null>(null);
@@ -363,7 +362,6 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
           const pctVal = pcts[b.symbol] ?? String(b.position_size_pct ?? 1);
           const expVal = expiredMins[b.symbol] ?? String(b.expired_after_minutes ?? 120);
           const slotVal = slotRelease[b.symbol] ?? String(b.slot_release_minutes ?? 360);
-          const tlpVal = totalLossPct[b.symbol] ?? String(b.total_loss_pct ?? 10);
           return (
             <div key={b.symbol} className="rounded-lg border border-zinc-800 bg-zinc-900 p-3">
               <div className="flex items-center justify-between gap-2">
@@ -463,15 +461,6 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
                   disabled={busy !== null}
                   title="Через сколько минут позиция перестаёт занимать слот max_positions. 0 = никогда. Позиция при этом НЕ закрывается."
                 />
-                <NumField
-                  label="Дневной убыток, %"
-                  suffix="%"
-                  value={tlpVal}
-                  onChange={(v) => setTotalLossPct((s) => ({ ...s, [b.symbol]: v }))}
-                  onSet={() => void run(`tlp-${b.symbol}`, () => updateConfig(b.symbol, { total_loss_pct: Number(tlpVal) || 0 }))}
-                  disabled={busy !== null}
-                  title="Дневной стоп: net за день ≤ -N% баланса на начало дня (Киев) → боты останавливаются. 0 = выкл."
-                />
               </div>
             </div>
           );
@@ -491,7 +480,6 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
               <th className="pr-3">free % (маржа от своб. депозита)</th>
               <th className="pr-3">протухание, мин</th>
               <th className="pr-3" title="Через сколько минут позиция перестаёт занимать слот max_positions (не закрывается)">слот, мин</th>
-              <th className="pr-3" title="Дневной стоп: net за день ≤ -N% баланса на начало дня (Киев)">дневной убыток, %</th>
               <th className="pr-3">actions</th>
             </tr>
           </thead>
@@ -602,24 +590,6 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
                       onClick={() =>
                         void run(`slot-${b.symbol}`, () =>
                           updateConfig(b.symbol, { slot_release_minutes: Number(slotRelease[b.symbol]) || 0 }),
-                        )
-                      }
-                    >
-                      set
-                    </button>
-                  </td>
-                  <td className="pr-3">
-                    <input
-                      value={totalLossPct[b.symbol] ?? String(b.total_loss_pct ?? 10)}
-                      onChange={(e) => setTotalLossPct((s) => ({ ...s, [b.symbol]: e.target.value }))}
-                      className="w-14 rounded border border-zinc-700 bg-zinc-900 px-1 py-1 font-mono sm:py-0.5"
-                    />
-                    <button
-                      className="ml-1 rounded border border-zinc-700 px-1.5 py-1 hover:bg-zinc-800 sm:py-0.5 disabled:opacity-50"
-                      disabled={busy !== null}
-                      onClick={() =>
-                        void run(`tlp-${b.symbol}`, () =>
-                          updateConfig(b.symbol, { total_loss_pct: Number(totalLossPct[b.symbol]) || 0 }),
                         )
                       }
                     >

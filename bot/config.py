@@ -46,8 +46,6 @@ class Config:
                                     # margin = free_balance * pct/100; позиция = margin * leverage.
                                     # Приоритет: ниже position_size_usd, выше LIVE_DEFAULT_MARGIN_USD/margin_pct.
                                     # 0 = выкл. По умолчанию 1%.
-    max_position_notional_usd: float = 0.0  # Потолок нотионала позиции, USD (0 = выкл). Жёсткий cap поверх любого сайзинга.
-    max_position_pct_equity: float = 0.0    # Потолок нотионала как % от equity (с нереализованным PnL) (0 = выкл).
     adx_period: int = 14              # ADX период для расчёта силы тренда
     adx_threshold: float = 0.0        # ADX порог: сигналы при adx >= threshold (0 = фильтр отключён; тип. 20–25)
     time_profit_close_hours: float = 0.0  # Принудительно закрыть прибыльную позицию старше N часов (0 = выкл)
@@ -198,7 +196,6 @@ HOT_RELOAD_FIELDS = frozenset({
     # Сайзинг и потолки (то, ради чего чаще всего лезут в дашборд).
     "position_size_pct", "position_size_usd", "margin_pct", "risk_pct",
     "fixed_qty", "fixed_notional_usd", "fixed_risk_usd",
-    "max_position_notional_usd", "max_position_pct_equity",
     # Уровни и фильтры входа: применяются к НОВЫМ позициям, открытую не трогают.
     "sl_pct", "tp1_pct", "tp2_pct", "tp1_close_pct", "use_fixed_tp_sl",
     "preset_sl_pct", "preset_tp_pct",

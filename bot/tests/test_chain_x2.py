@@ -3,14 +3,13 @@
 Запуск: cd bot && python -m pytest tests/test_chain_x2.py -q
 
 Проверяем:
-* размеры ПОЗИЦИЙ: |S_total_{k+1}| = 2 x |S_total_k| с капом
-  max_position_notional_usd; ордер q = S_total_{k+1} - N;
+* размеры ПОЗИЦИЙ: |S_total_{k+1}| = 2 x |S_total_k| без конфиг-капа
+  (max_position_notional_usd в x2 не применяется); ордер q = S_total_{k+1} - N;
 * TP: комиссии (taker вход + maker TP) + addon на нотионал ПОЗИЦИИ +
   накопленный убыток; прибыль на TP = addon x нотионал позиции;
 * TP первой ноги = издержки + addon, SL = sl_pct, tp1_close_pct=100;
-* 5-ног цепочку (позиции 10, 20, 40, 50, 50 USD) и положительный PnL на TP;
+* 5-ног цепочку (позиции 10, 20, 40, 80, 160 USD) и положительный PnL на TP;
 * остановку на глубине 5 (chain_max_depth=5 → максимум 4 шага);
-* остановку по USD-лимиту $1.5 (chain_loss_cap_usd) при глобальном pct=0;
 * что остальные символы (chain_mode=off) не затронуты.
 """
 import asyncio
@@ -39,9 +38,7 @@ def make_cfg(**kw):
         mode="live",
         chain_mode="fee_addon_x2",
         chain_max_depth=5,
-        chain_loss_cap_usd=1.5,
         chain_addon_per_10usd=0.02,
-        max_position_notional_usd=50.0,
         taker_fee_pct=0.05,
         maker_fee_pct=0.02,
         reverse_chain_max=10,
@@ -179,16 +176,16 @@ def test_single_leg_doubles_position_and_tp_covers_cost():
     assert cycle == pytest.approx(addon)
 
 
-def test_position_capped_at_max_notional():
-    cfg = make_cfg(max_position_notional_usd=50.0)
+def test_position_not_capped_by_config():
+    cfg = make_cfg()
     om = make_om(cfg)
     sizing = om._chain_x2_sizing(1.0, 30.0, 0.0, 0.0, "SHORT")
     assert sizing is not None
     T, S_total, q, f_in, f_out, p, w = sizing
-    assert abs(S_total) == pytest.approx(50.0)   # 2 x 30 = 60 → кап 50
-    assert abs(q) == pytest.approx(80.0)         # 50 + |N| 30
-    assert S_total == pytest.approx(-50.0)
-    assert q == pytest.approx(-80.0)
+    assert abs(S_total) == pytest.approx(60.0)   # 2 x 30, конфиг-кап не режет
+    assert abs(q) == pytest.approx(90.0)         # 60 + |N| 30
+    assert S_total == pytest.approx(-60.0)
+    assert q == pytest.approx(-90.0)
 
 
 def test_zero_position_returns_none():
@@ -197,7 +194,7 @@ def test_zero_position_returns_none():
 
 
 # --------------------------------------------------------------------------
-# 3. Цепочка из 5 ног: позиции 10 → 20 → 40 → 50 → 50 USD
+# 3. Цепочка из 5 ног: позиции 10 → 20 → 40 → 80 → 160 USD
 # --------------------------------------------------------------------------
 def test_five_leg_chain_doubles_position_and_positive_tp():
     cfg = make_cfg()
@@ -207,9 +204,9 @@ def test_five_leg_chain_doubles_position_and_positive_tp():
     nr = 0.0            # накопленный реализованный убыток цикла
     U = -0.10           # плавающий убыток открытой книги на триггере
 
-    # Позиция после разворота = 2 x |S_total_k|, кап $50. Ордер = позиция + |N|.
-    expected_pos = [20.0, 40.0, 50.0, 50.0]
-    expected_order = [30.0, 60.0, 90.0, 100.0]
+    # Позиция после разворота = 2 x |S_total_k|. Ордер = позиция + |N|.
+    expected_pos = [20.0, 40.0, 80.0, 160.0]
+    expected_order = [30.0, 60.0, 120.0, 240.0]
     dirs = ["SHORT", "LONG", "SHORT", "LONG"]
 
     assert N == pytest.approx(10.0)   # первая нога
@@ -241,7 +238,7 @@ def test_five_leg_chain_doubles_position_and_positive_tp():
         N = S_total
         nr -= 0.05   # имитация реализованного убытка закрытой ноги
 
-    assert abs(N) == pytest.approx(50.0)   # пятая нога: позиция $50
+    assert abs(N) == pytest.approx(160.0)   # пятая нога: позиция $160
 
 
 # --------------------------------------------------------------------------
@@ -325,7 +322,7 @@ def test_global_pct_still_works_without_usd_cap():
 
 
 # --------------------------------------------------------------------------
-# backstop -> next leg: chain_max_steps (глубина 5) + chain_loss_cap_usd
+# backstop -> next leg: chain_max_steps (глубина 5)
 # --------------------------------------------------------------------------
 def test_backstop_chain_respects_chain_max_steps():
     # chain_max_steps для fee_addon_x2 = chain_max_depth - 1 = 4 (шаги 0..4, 5 ног).
@@ -340,15 +337,15 @@ def test_backstop_chain_respects_chain_max_steps():
     assert chain_max_steps(make_cfg(chain_max_depth=5, reverse_chain_max=10)) == 4
 
 
-def test_backstop_chain_respects_chain_loss_cap_usd(monkeypatch):
+def test_backstop_chain_cum_cap_uses_global_pct(monkeypatch):
     import main as bot_main
 
     cfg = make_cfg(chain_mode="fee_addon_x2", chain_max_depth=5,
-                   chain_loss_cap_usd=1.5, reverse_chain_max=99)
+                   reverse_chain_max=99)
     om = make_om(cfg)
     tracker = SimpleNamespace(position=SimpleNamespace(is_reverse=True,
                                                        reverse_chain_step=1))
-    monkeypatch.setattr(bot_main, "_resolve_cum_loss_pct", lambda: 0.0)
+    monkeypatch.setattr(bot_main, "_resolve_cum_loss_pct", lambda: 30.0)
 
     calls = {}
 
@@ -358,7 +355,8 @@ def test_backstop_chain_respects_chain_loss_cap_usd(monkeypatch):
 
     async def fake_evaluate(symbol, order_mgr, trk, log, *, fresh, net_realized, unrealized):
         calls.update(symbol=symbol, fresh=fresh, net_realized=net_realized,
-                     unrealized=unrealized, usd_cap=bot_main._CUM_CAP.usd_cap)
+                     unrealized=unrealized, usd_cap=bot_main._CUM_CAP.usd_cap,
+                     pct=bot_main._CUM_CAP.pct)
         return _Snap()
 
     monkeypatch.setattr(bot_main._CUM_CAP, "evaluate", fake_evaluate)
@@ -369,14 +367,15 @@ def test_backstop_chain_respects_chain_loss_cap_usd(monkeypatch):
     assert calls["fresh"] is True
     assert calls["net_realized"] == pytest.approx(-1.6)
     assert calls["unrealized"] == 0.0
-    assert calls["usd_cap"] == pytest.approx(1.5)   # chain_loss_cap_usd для x2
-    assert bot_main._CUM_CAP.usd_cap == pytest.approx(1.5)
+    # Единственный порог — глобальный % из дашборда, USD-капа больше нет.
+    assert calls["pct"] == pytest.approx(30.0)
+    assert calls["usd_cap"] == 0.0
 
 
-def test_backstop_chain_loss_cap_disabled_when_zero(monkeypatch):
+def test_backstop_chain_cap_disabled_when_zero(monkeypatch):
     import main as bot_main
 
-    cfg = make_cfg(chain_mode="fee_addon_x2", chain_loss_cap_usd=0.0)
+    cfg = make_cfg(chain_mode="fee_addon_x2")
     om = make_om(cfg)
     monkeypatch.setattr(bot_main, "_resolve_cum_loss_pct", lambda: 0.0)
     # pct=0 + usd_cap=0 → CumLossCap.enabled False → не блокирует

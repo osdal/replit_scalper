@@ -130,7 +130,8 @@ export class SlotReservations {
         };
       }
 
-      if (occupied >= max) {
+      // max == 0 означает «без лимита» — единственный ограничитель — max_position_loss_pct.
+      if (max > 0 && occupied >= max) {
         return {
           allowed: false, own: false, reservationId: null,
           occupied, reserved: reservedCount,
@@ -193,12 +194,13 @@ export class SlotReservations {
 }
 
 /**
- * Защита от «тихого отключения» лимита: Number("abc") = NaN, а `x >= NaN` всегда
- * false — то есть опечатка в MAX_POSITIONS превращала бы лимит в бесконечный.
- * Возвращает валидное целое >= 1 либо fallback.
+ * Защита от «тихого отключения» лимита: Number("abc") = NaN.
+ * 0 и отрицательные значения означают «без лимита» (отключают max_positions),
+ * т.к. единственный ограничитель торговли — max_position_loss_pct (просадка позиции).
+ * Возвращает валидное целое >= 0 либо fallback.
  */
 export function sanitizeMaxPositions(value: unknown, fallback: number): number {
   const n = Number(value);
-  if (Number.isFinite(n) && n >= 1) return Math.floor(n);
+  if (Number.isFinite(n) && n >= 0) return Math.floor(n);
   return fallback;
 }

@@ -34,7 +34,6 @@ BASE = {
     "log_file": "test.log",
     "position_size_pct": 0.8,
     "position_size_usd": 0.0,
-    "max_position_notional_usd": 0.0,
     "expired_after_minutes": 120,
 }
 
@@ -65,12 +64,10 @@ class HotReloadTest(unittest.TestCase):
     def test_applies_caps_and_limits(self):
         self.write({
             **BASE,
-            "max_position_notional_usd": 50.0,
             "expired_after_minutes": 30,
             "max_positions": 7,
         })
         self.assertTrue(self.reload())
-        self.assertEqual(self.cfg.max_position_notional_usd, 50.0)
         self.assertEqual(self.cfg.expired_after_minutes, 30)
         self.assertEqual(self.cfg.max_positions, 7)
 

@@ -56,22 +56,18 @@ def patch_io(om, sizing):
 
     om._reverse_sizing = lambda *a, **k: sizing
 
-    async def fake_split(side, qty, mode, fallback_price=0.0):
+    async def fake_split(side, qty, mode, fallback_price=0.0, round_up=False):
         calls.append(("ORDER", side, qty))
         return qty, fallback_price, 1
 
     async def fake_tp(direction, price, qty):
         calls.append(("TP", direction, price, qty))
 
-    async def no_cap():
-        return 0.0
-
     async def no_lev():
         return None
 
     om._place_market_split = fake_split
     om._place_tp_limit = fake_tp
-    om._notional_cap_usd = no_cap
     om._set_leverage = no_lev
     return calls
 
@@ -156,3 +152,36 @@ def test_floor_disabled_when_min_notional_unknown():
 
     order = [c for c in calls if c[0] == "ORDER"]
     assert order[0][2] == pytest.approx(0.82, abs=1e-9)  # 0.8247 → шаг 0.01 вниз
+
+
+def test_notional_cap_limits_net_position_not_order():
+    """Капа нет: размер ордера = целевое нетто − текущее нетто,
+    без какого-либо ограничения на нотионал/ордер.
+
+    Сайзинг просит нетто -0.60 при текущем нетто +0.45 → q = -1.05,
+    qty = 1.05. Никакой неional/маржевый капинг не применяется —
+    единственный ограничитель риска — max_position_loss_pct.
+    """
+    om = make_om()
+    calls = patch_io(
+        om,
+        (10.866, -0.60, -1.05, 0.0005, 0.0005, 0.005, 0.016),
+    )
+
+    res = chain(om)
+
+    order = [c for c in calls if c[0] == "ORDER"]
+    assert len(order) == 1
+    _, side, qty = order[0]
+    assert side == "SELL"
+    # q = -1.05 из сайзинга (S_total - N = -0.60 - 0.45), qty = |q| = 1.05
+    assert qty == pytest.approx(1.05, abs=1e-9)
+
+    tp = [c for c in calls if c[0] == "TP"]
+    assert len(tp) == 1
+    assert tp[0][1] == "SHORT"
+    assert tp[0][3] == pytest.approx(0.60, abs=1e-9)  # итоговое нетто после цепочки
+
+    assert res is not None
+    assert res[1] == pytest.approx(0.60, abs=1e-9)  # held_qty = |S_total| = 0.60
+    assert res[2] == pytest.approx(10.866, abs=1e-6)  # tp_price = T

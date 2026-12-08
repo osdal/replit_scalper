@@ -88,7 +88,7 @@ function readGlobalLimits(): GlobalLimits {
   // 2) Env (docker-compose / .env.live)
   const envMax = process.env.MAX_POSITIONS;
   const envMaxWithExpired = process.env.MAX_POSITIONS_WITH_EXPIRED;
-  const def = { max_positions: 2, max_positions_with_expired: 3 };
+  const def = { max_positions: 0, max_positions_with_expired: 0 };
   return {
     max_positions: (envMax !== undefined && envMax !== null && envMax !== "")
       ? sanitizeMaxPositions(envMax, def.max_positions)

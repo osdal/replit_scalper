@@ -205,43 +205,6 @@ def _extract_max_leverage(data: object) -> Optional[int]:
     return None
 
 
-def _extract_notional_cap(data: object, leverage: int) -> Optional[float]:
-    """Максимальный нотионал (USD) для выбранного плеча из futures_leverage_bracket.
-
-    Берём самую «узкую» корзину, которая ещё допускает наше плечо
-    (initialLeverage >= leverage) — её notionalCap и есть потолок позиции.
-    """
-    blocks = []
-    if isinstance(data, dict):
-        blocks.append(data)
-    elif isinstance(data, list):
-        blocks.extend(item for item in data if isinstance(item, dict))
-
-    for blk in blocks:
-        brackets = blk.get("brackets")
-        if brackets is None and ("initialLeverage" in blk or "leverage" in blk):
-            brackets = [blk]
-        if not isinstance(brackets, list):
-            continue
-        eligible = []
-        for b in brackets:
-            if not isinstance(b, dict):
-                continue
-            try:
-                lev = int(float(b.get("initialLeverage", b.get("leverage"))))
-                cap = float(b.get("notionalCap", 0) or 0)
-                floor = float(b.get("notionalFloor", 0) or 0)
-            except (TypeError, ValueError):
-                continue
-            if lev >= leverage and cap > 0:
-                eligible.append((floor, cap))
-        if eligible:
-            # минимальный floor → самый низкий cap для нашего плеча
-            eligible.sort(key=lambda x: x[0])
-            return eligible[0][1]
-    return None
-
-
 class OrderManager:
     def __init__(self, cfg: Config, logger: logging.Logger, client: Optional[AsyncClient] = None,
                  config_path: Optional[str] = None):
@@ -281,9 +244,7 @@ class OrderManager:
         self._position_cache = {"value": None, "ts": 0.0, "symbol": None}
         # Кэш максимально допустимого плеча символа (bracket 1 initialLeverage).
         self._max_leverage_cache: Optional[int] = None
-        # Кэш биржевого потолка нотионала для текущего плеча.
-        self._notional_cap_cache: Optional[float] = None
-        # Кэш equity (с нереализованным PnL) для потолка % от счёта.
+        # Кэш equity (с нереализованным PnL) для расчёта реф-депозита backstop.
         self._equity_cache = {"value": None, "ts": 0.0}
         # Последнее залогированное (configured, effective) для [LEVERAGE] clamped,
         # чтобы логировать зажим на старте и при каждом изменении, но не каждый вход.
@@ -387,7 +348,8 @@ class OrderManager:
         return _round_step_up(qty, self._step_size)
 
     async def _place_market_split(
-        self, side: str, qty: float, mode: str, fallback_price: float = 0.0
+        self, side: str, qty: float, mode: str, fallback_price: float = 0.0,
+        round_up: bool = False,
     ) -> Tuple[float, float, int]:
         """Отправляет market-ордер(ы) суммарным объёмом qty, разбивая на части не
         больше биржевого maxQty (ограничение на ОДИН ордер). Каждая часть обязана
@@ -422,7 +384,12 @@ class OrderManager:
                     chunk = remaining - min_qty
                 if chunk <= 0 or chunk > max_qty:
                     chunk = max_qty
-            chunk = await self._adjust_qty(chunk, mode=mode)
+            if round_up and chunk >= remaining - 1e-12:
+                # x2: последнюю часть округляем вверх, чтобы не потерять
+                # stepSize и не сделать ногу меньше удвоенной.
+                chunk = await self._adjust_qty_up(chunk, mode=mode)
+            else:
+                chunk = await self._adjust_qty(chunk, mode=mode)
             if chunk <= 0:
                 break
             order = await self.client.futures_create_order(
@@ -1284,11 +1251,16 @@ class OrderManager:
         self, P: float, N: float, net_realized: float, U_eff: float,
         new_dir: str,
     ) -> Optional[Tuple[float, float, float, float, float, float, float]]:
-        """fee_addon_x2: позиция k+1 = 2 x |S_total_k| (кап max_position_notional_usd).
+        """fee_addon_x2: позиция k+1 = 2 x |S_total_k| (без конфиг-капа).
 
         Удваивается НЕ ордер, а итоговая ПОЗИЦИЯ после разворота:
-            |S_total_{k+1}| = min(2 x |S_total_k|, max_position_notional_usd)
+            |S_total_{k+1}| = 2 x |S_total_k|
             q = S_total_{k+1} - N   (по модулю = |S_total_{k+1}| + |N|)
+        Поэтому ноги растут 8 → 16 → 32 → …, а объём рыночного ордера на шаге
+        больше итоговой ноги (он закрывает старую и открывает новую). Потолок
+        max_position_notional_usd здесь намеренно НЕ применяется: он резал
+        именно ордер, из-за чего нетто после разворота не росло. Жёсткие
+        границы (биржа/маржа) проверяются в _open_reverse_position_chain.
         TP на удерживаемом нетте S_total покрывает:
             L = max(0, -(net_realized + U_eff))   — накопленный убыток цикла
             fees = taker*|q|*P + maker*|S_total|*P — вход (taker) + TP-выход (maker)
@@ -1303,15 +1275,12 @@ class OrderManager:
             return None
         if P <= 0 or abs(N) <= 0:
             return None
-        cap = float(getattr(self.cfg, "max_position_notional_usd", 0.0) or 0.0)
         taker = float(getattr(self.cfg, "taker_fee_pct", 0.05) or 0.0) / 100.0
         maker = float(getattr(self.cfg, "maker_fee_pct", 0.02) or 0.0) / 100.0
         addon_per = float(getattr(self.cfg, "chain_addon_per_10usd", 0.02) or 0.0)
 
         cur_notional = abs(N) * P
         pos_notional = 2.0 * cur_notional
-        if cap > 0:
-            pos_notional = min(pos_notional, cap)
         if pos_notional <= 0:
             return None
         pos_units = pos_notional / P
@@ -1861,21 +1830,15 @@ class OrderManager:
 
         qty = abs(q)
         capped = False
-        # Потолок нотионала (конфиг/%equity/биржевой брекет) — ограничение на ВЕСЬ
-        # нетто, его не обходим. А биржевой maxQty на ОДИН ордер обходим разбивкой
-        # (см. _place_market_split ниже), иначе хедж режется и цикл не выходит в ноль.
-        if mode == "live":
-            cap_usd = await self._notional_cap_usd()
-            if cap_usd > 0 and P and P > 0:
-                max_qty_cap = cap_usd / P
-                if qty > max_qty_cap:
-                    self.log.warning(
-                        f"[REVERSE] chain qty capped by notional cap | requested={qty} "
-                        f"cap_qty={max_qty_cap} notional_cap=${cap_usd:.2f}"
-                    )
-                    qty = max_qty_cap
-                    capped = True
-        if floor_applied and not capped:
+        # Никаких потолков нотионала: единственный ограничитель риска —
+        # max_position_loss_pct (просадка позиции) из дашборда. Размер ноги
+        # задаёт сайзинг реверса; снизу остаётся только биржевой MIN_NOTIONAL
+        # (флор выше), иначе позицию нельзя ни защитить, ни закрыть.
+        if is_x2:
+            # x2: округляем ордер ВВЕРХ, чтобы итоговое нетто было не меньше
+            # удвоенного (round-down съедал часть ноги на шаге stepSize).
+            qty = await self._adjust_qty_up(qty, mode=mode)
+        elif floor_applied and not capped:
             # Флор считался «снизу»: округляем объём вверх, иначе хвост float
             # (0.9199999999999999 → 0.91) снова уводит ногу под minNotional.
             qty = await self._adjust_qty_up(qty, mode=mode)
@@ -1908,7 +1871,9 @@ class OrderManager:
         if mode == "live":
             try:
                 await self._set_leverage()
-                filled, vwap, chunks = await self._place_market_split(side, qty, mode, fallback_price=P)
+                filled, vwap, chunks = await self._place_market_split(
+                    side, qty, mode, fallback_price=P, round_up=is_x2
+                )
                 if filled <= 0:
                     raise RuntimeError("market split returned no fill")
                 if filled < qty - 1e-9:
@@ -1955,7 +1920,9 @@ class OrderManager:
 
         # Фактическое нетто после ордера. Без клампа = S_total; при клампе
         # используем реально достижимый объём (цикл в ноль не выводится).
-        if capped:
+        if is_x2 or capped:
+            # Фактический нетто по филлу: для x2 округление/сплит могут дать
+            # чуть больше плана, и TP должен закрывать именно реальную позицию.
             actual_net = N + signed_qty
         else:
             actual_net = S_total
@@ -1982,11 +1949,6 @@ class OrderManager:
                     if (S_req > 0) == (new_dir == "LONG"):
                         need = abs(S_req) - abs(actual_net)
                         add_qty = await self._adjust_qty(need, mode=mode) if need > 0 else 0.0
-                        cap_usd2 = await self._notional_cap_usd()
-                        if cap_usd2 > 0 and entry_price > 0:
-                            room = cap_usd2 - abs(actual_net) * entry_price
-                            add_qty = 0.0 if room <= 0 else min(add_qty, room / entry_price)
-                            add_qty = await self._adjust_qty(add_qty, mode=mode)
                         if add_qty > 0:
                             side2 = _direction_to_side(new_dir)
                             add_filled, add_vwap, add_chunks = await self._place_market_split(
@@ -2308,35 +2270,17 @@ class OrderManager:
                     entry_price=signal.entry_price,
                     leverage=self.cfg.leverage,
                 )
-        # Потолок нотионала (конфиг / % от equity с нереализованным PnL / брекет биржи).
-        cap_usd = 0.0
-        if mode == "live" and raw_qty > 0 and signal.entry_price > 0:
-            cap_usd = await self._notional_cap_usd()
-            if cap_usd > 0:
-                max_qty_cap = cap_usd / signal.entry_price
-                if raw_qty > max_qty_cap:
-                    self.log.info(
-                        f"[CAP] qty clamped by notional cap | requested={raw_qty:.6f} "
-                        f"capped={max_qty_cap:.6f} notional_cap=${cap_usd:.2f}"
-                    )
-                    raw_qty = max_qty_cap
+        # Никаких потолков нотионала: размер определяется сайзингом (маржа/риск),
+        # а единственный ограничитель риска — max_position_loss_pct (просадка
+        # позиции) из дашборда, который применяет CumLossCap.
         qty = await self._adjust_qty(raw_qty, mode=mode)
 
-        # minNotional: (a) биржевой минимум должен влезать в наш потолок нотионала,
-        # иначе символ торговать нельзя (BTCUSDT: minNotional $50 при cap $50 —
-        # каждая позиция была бы на грани и получала -4164/-2022); (b) если
-        # расчётный объём ниже минимума, поднимаем qty ровно до допустимого.
+        # minNotional: если расчётный объём ниже биржевого минимума, поднимаем
+        # qty ровно до допустимого — иначе ордер отклонится с -4164/-2022.
         if mode == "live" and qty > 0 and signal.entry_price > 0:
             min_notional = await self._get_min_notional_usd()
             entry_px = float(signal.entry_price)
             if min_notional > 0:
-                if cap_usd > 0 and min_notional >= cap_usd:
-                    self.log.warning(
-                        f"[CAP] minNotional ${min_notional:.2f} >= notional cap "
-                        f"${cap_usd:.2f} — symbol is not tradable at this size, "
-                        f"skipping entry"
-                    )
-                    return None
                 if qty * entry_px < min_notional:
                     need = min_notional / entry_px
                     try:
@@ -2352,13 +2296,6 @@ class OrderManager:
                             f"[LIVE] cannot reach minNotional ${min_notional:.2f} | "
                             f"qty={bumped_qty} notional≈${bumped_notional:.4f} — "
                             f"skipping entry"
-                        )
-                        return None
-                    if cap_usd > 0 and bumped_notional > cap_usd * 1.0001:
-                        self.log.warning(
-                            f"[LIVE] minNotional bump exceeds notional cap | "
-                            f"qty={bumped_qty} notional≈${bumped_notional:.2f} > "
-                            f"cap=${cap_usd:.2f} — skipping entry"
                         )
                         return None
                     self.log.info(
@@ -2746,24 +2683,6 @@ class OrderManager:
             self._max_leverage_cache = max_lev
         return max_lev
 
-    async def _get_symbol_notional_cap(self) -> Optional[float]:
-        """Биржевой потолок нотионала (USD) для текущего плеча символа."""
-        if self._notional_cap_cache is not None:
-            return self._notional_cap_cache
-        try:
-            leverage = int(self.cfg.leverage)
-        except (TypeError, ValueError):
-            leverage = 1
-        try:
-            data = await self.client.futures_leverage_bracket(symbol=self.cfg.symbol)
-            cap = _extract_notional_cap(data, leverage)
-            if cap is not None:
-                self._notional_cap_cache = cap
-            return cap
-        except Exception as e:
-            self.log.debug(f"[CAP] bracket notional fetch failed: {e}")
-            return None
-
     async def _get_equity(self) -> float:
         """Equity счёта с учётом нереализованного PnL (totalMarginBalance)."""
         now = time.time()
@@ -2781,51 +2700,6 @@ class OrderManager:
         except Exception as e:
             self.log.debug(f"[CAP] equity fetch failed: {e}")
         return float(cache["value"] or 0.0)
-
-    async def _get_available_margin(self) -> float:
-        """Свободная маржа (availableBalance) — потолок объёма, чтобы не ловить -2019."""
-        now = time.time()
-        cache = getattr(self, "_avail_margin_cache", None)
-        if cache and cache.get("value") is not None and (now - float(cache.get("ts", 0.0))) < 30.0:
-            return float(cache["value"])
-        try:
-            acct = await self.client.futures_account()
-            avail = float(acct.get("availableBalance") or 0.0)
-            self._avail_margin_cache = {"value": avail, "ts": now}
-            return avail
-        except Exception as e:
-            self.log.debug(f"[CAP] available margin fetch failed: {e}")
-        return 0.0
-
-    async def _notional_cap_usd(self) -> float:
-        """Потолок нотионала: min(абсолютный, % от equity, доступная маржа×плечо, биржевой брекет)."""
-        caps = []
-        try:
-            abs_cap = float(getattr(self.cfg, "max_position_notional_usd", 0.0) or 0.0)
-        except (TypeError, ValueError):
-            abs_cap = 0.0
-        if abs_cap > 0:
-            caps.append(abs_cap)
-        try:
-            pct = float(getattr(self.cfg, "max_position_pct_equity", 0.0) or 0.0)
-        except (TypeError, ValueError):
-            pct = 0.0
-        if pct > 0:
-            eq = await self._get_equity()
-            if eq > 0:
-                caps.append(eq * pct / 100.0)
-        # Доступная маржа × плечо (с запасом 5%) — чтобы хедж/вход не упирались в -2019.
-        try:
-            avail = await self._get_available_margin()
-            if avail > 0:
-                lev = int(self.cfg.leverage) if self.cfg.leverage else 1
-                caps.append(avail * lev * 0.95)
-        except Exception:
-            pass
-        bracket_cap = await self._get_symbol_notional_cap()
-        if bracket_cap and bracket_cap > 0:
-            caps.append(bracket_cap)
-        return min(caps) if caps else 0.0
 
     def _log_leverage_clamp(self, configured: int, effective: int) -> None:
         """Логирует зажим плеча на старте и при каждом изменении, но не каждый вход."""
