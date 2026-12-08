@@ -44,6 +44,41 @@ export async function fetchBots() {
   return apiFetch(`${API}/bots`);
 }
 
+/**
+ * Рекомендательные рыночные индикаторы (ATR14%, EMA20) по klines Binance.
+ * Считаются на API-сервере и кэшируются; торговую логику не меняют.
+ */
+export type AtrRegime = "LOW" | "MID" | "HIGH";
+export type EmaTrend = "up" | "down" | "flat";
+
+export interface MarketIndicator {
+  symbol: string;
+  timeframe: string;
+  price: number | null;
+  atr: number | null;
+  atr_pct: number | null;
+  atr_avg_pct: number | null;
+  atr_percentile: number | null;
+  atr_regime: AtrRegime | null;
+  ema20: number | null;
+  ema_dev_pct: number | null;
+  ema_slope_pct: number | null;
+  ema_trend: EmaTrend | null;
+  bars: number;
+  updated_at: string;
+  error?: string | null;
+}
+
+export async function fetchIndicators(
+  symbols: string[],
+  timeframe = "5m"
+): Promise<{ timeframe: string; indicators: MarketIndicator[] }> {
+  const qs = new URLSearchParams();
+  if (symbols.length) qs.set("symbols", symbols.join(","));
+  qs.set("timeframe", timeframe);
+  return apiFetch(`${API}/indicators?${qs.toString()}`, { timeoutMs: ACTION_TIMEOUT_MS });
+}
+
 export async function fetchTrades(symbol?: string, limit = 50) {
   // Собираем query через URLSearchParams, а не через `new URL(...)`: API теперь
   // относительный ("/api"), а `new URL` без базового URL бросает TypeError.

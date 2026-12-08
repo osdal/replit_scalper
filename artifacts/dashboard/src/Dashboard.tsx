@@ -1,10 +1,11 @@
-import { useState, useEffect, useCallback, Fragment } from "react";
+import { useState, useEffect, useCallback, useMemo, Fragment } from "react";
 import OptimizerTab from "./OptimizerTab";
 import RecoveryTab from "./RecoveryTab";
+import RecommendationsTab from "./RecommendationsTab";
 import LivePanel from "./LivePanel";
 import OpsControl from "./OpsControl";
 import { fmtKyiv, fmtKyivTime } from "./lib/kyivTime";
-import { fetchBots, fetchTrades, fetchStats, fetchDrawdown, fetchOpenTradesCount, startBot, stopBot, killBot, deleteBot, syncBinance, runBacktest, clearTrades, refreshBots, stopAllBots, clearRecoveryChains, healthz, updateConfig, closeAllAndReset, internalMe, internalStatement, internalTopUp, registrationUsers, registrationStats, registrationSetStatus, registrationDeleteUser, registrationSettings, registrationSetGift, internalClientDetail, internalSetBalance, internalSaveKeys, internalDeleteKeys, fetchPositions, type PositionView, type ClientDetail, type RegisteredUser, type RegistrationStats, scalePreview, scaleExecute, scaleReducePreview, scaleReduceExecute, type ScaleResult } from "./hooks/useApi";
+import { fetchBots, fetchTrades, fetchStats, fetchDrawdown, fetchOpenTradesCount, startBot, stopBot, killBot, deleteBot, syncBinance, runBacktest, clearTrades, refreshBots, stopAllBots, clearRecoveryChains, healthz, updateConfig, closeAllAndReset, internalMe, internalStatement, internalTopUp, registrationUsers, registrationStats, registrationSetStatus, registrationDeleteUser, registrationSettings, registrationSetGift, internalClientDetail, internalSetBalance, internalSaveKeys, internalDeleteKeys, fetchPositions, fetchIndicators, type PositionView, type ClientDetail, type RegisteredUser, type RegistrationStats, type MarketIndicator, scalePreview, scaleExecute, scaleReducePreview, scaleReduceExecute, type ScaleResult } from "./hooks/useApi";
 import { Card, CardContent, CardHeader, CardTitle } from "./components/ui/card";
 import { Badge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
@@ -18,7 +19,7 @@ import {
 import {
   Activity, TrendingUp, TrendingDown, DollarSign, BarChart2, AlertTriangle, Zap,
   Play, Square, RefreshCw, Settings, Link2, Download, History, Trash2, Wallet, Coins, Layers,
-  User, Users, ShieldCheck, Ban, CheckCircle2, KeyRound,
+  User, Users, ShieldCheck, Ban, CheckCircle2, KeyRound, Sparkles,
 } from "lucide-react";
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -277,7 +278,7 @@ function llmProviderBadges(status: LLMStatus) {
 
 // ── Bot Card ─────────────────────────────────────────────────────────────────
 
-function BotCard({ bot, onToggle, onKill, onSaveConfig, isToggling, onDelete, trades }: { bot: Bot; onToggle: () => void; onKill: () => void; onSaveConfig: (symbol: string, cfg: Record<string, unknown>) => void; isToggling: boolean; onDelete: (symbol: string) => void; trades: Trade[] }) {
+function BotCard({ bot, onToggle, onKill, onSaveConfig, isToggling, onDelete, trades, indicator }: { bot: Bot; onToggle: () => void; onKill: () => void; onSaveConfig: (symbol: string, cfg: Record<string, unknown>) => void; isToggling: boolean; onDelete: (symbol: string) => void; trades: Trade[]; indicator?: MarketIndicator | null }) {
   const [showCfg, setShowCfg] = useState(false);
   const [cfg, setCfg] = useState<Record<string, string>>({});
 
@@ -393,6 +394,51 @@ function BotCard({ bot, onToggle, onKill, onSaveConfig, isToggling, onDelete, tr
              {bot.current_price != null ? `$${bot.current_price.toLocaleString()}` : "—"}
            </span>
         </div>
+        {indicator && !indicator.error ? (
+          <>
+            <div className="flex justify-between text-sm">
+              <span
+                className="text-zinc-400"
+                title={`ATR(14) в % от цены — волатильность символа. Режим: положение текущего ATR% в собственной истории (${indicator.atr_percentile != null ? `перцентиль ${(indicator.atr_percentile * 100).toFixed(0)}%` : "нет данных"}). Справочно, на торговлю не влияет.`}
+              >
+                ATR 14
+              </span>
+              <span className="flex items-center gap-1.5 font-mono">
+                {indicator.atr_pct != null ? `${indicator.atr_pct.toFixed(2)}%` : "—"}
+                <span className={`rounded border px-1.5 py-0.5 text-[10px] ${
+                  indicator.atr_regime === "LOW" ? "bg-sky-500/15 text-sky-300 border-sky-500/40"
+                    : indicator.atr_regime === "MID" ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
+                      : indicator.atr_regime === "HIGH" ? "bg-amber-500/15 text-amber-300 border-amber-500/40"
+                        : "bg-zinc-800 text-zinc-400 border-zinc-700"
+                }`}>
+                  {indicator.atr_regime ?? "—"}
+                </span>
+              </span>
+            </div>
+            <div className="flex justify-between text-sm">
+              <span
+                className="text-zinc-400"
+                title="EMA20 по close: цена выше/ниже средней и наклон за последние 10 баров. Справочно, на торговлю не влияет."
+              >
+                EMA20
+              </span>
+              <span className="flex items-center gap-1.5 font-mono">
+                <span className="text-zinc-300">{fmtPrice(indicator.ema20)}</span>
+                <span className={indicator.ema_dev_pct == null ? "text-zinc-500" : indicator.ema_dev_pct >= 0 ? "text-emerald-400" : "text-red-400"}>
+                  {indicator.ema_dev_pct != null ? `${indicator.ema_dev_pct >= 0 ? "+" : ""}${indicator.ema_dev_pct.toFixed(2)}%` : "—"}
+                </span>
+                <span className={indicator.ema_trend === "up" ? "text-emerald-400" : indicator.ema_trend === "down" ? "text-red-400" : "text-zinc-500"}>
+                  {indicator.ema_trend === "up" ? "↑" : indicator.ema_trend === "down" ? "↓" : indicator.ema_trend === "flat" ? "→" : "—"}
+                </span>
+              </span>
+            </div>
+          </>
+        ) : (
+          <div className="flex justify-between text-sm text-zinc-600" title={indicator?.error || "Нет данных ATR/EMA20"}>
+            <span>ATR 14 / EMA20</span>
+            <span>нет данных</span>
+          </div>
+        )}
         <div className="flex justify-between text-sm">
           <span className="text-zinc-400">Heartbeat</span>
           <span className="text-zinc-300">{heartbeatAge(bot.last_heartbeat)}</span>
@@ -1139,6 +1185,9 @@ const STORAGE_KEY = "backtest_result";
 
 export default function Dashboard() {
   const [bots, setBots] = useState<Bot[]>([]);
+  // Рекомендательные ATR/EMA20 по символам (ключ — symbol). На торговлю не влияют.
+  const [indicators, setIndicators] = useState<Record<string, MarketIndicator>>({});
+  const [indicatorsLoading, setIndicatorsLoading] = useState(true);
   const [trades, setTrades] = useState<Trade[]>([]);
   // Сырой список ВСЕХ сделок (включая rejected) — нужен BotCard, чтобы скрыть
   // позицию, открытую отклонённым сигналом. В `trades` rejected уже отфильтрованы,
@@ -1395,6 +1444,54 @@ export default function Dashboard() {
     const id = setInterval(load, 15_000);
     return () => clearInterval(id);
   }, [load]);
+
+  // ── Рекомендательные ATR/EMA20 ────────────────────────────────────────────
+  // Считаются на API-сервере по klines Binance с кэшем ~2 мин. Это только
+  // отображение: торговая логика ботов не меняется.
+  const indicatorKey = useMemo(() => {
+    const pairs = bots.map((b) => `${b.symbol}:${b.timeframe || "5m"}`);
+    return [...new Set(pairs)].sort().join("|");
+  }, [bots]);
+
+  useEffect(() => {
+    if (!bots.length) {
+      setIndicators({});
+      setIndicatorsLoading(false);
+      return;
+    }
+    let cancelled = false;
+    const fetchAll = async () => {
+      setIndicatorsLoading(true);
+      // Группируем по рабочему таймфрейму бота — индикаторы считаются на нём.
+      const groups = new Map<string, Set<string>>();
+      for (const b of bots) {
+        const tf = b.timeframe || "5m";
+        if (!groups.has(tf)) groups.set(tf, new Set());
+        groups.get(tf)!.add(b.symbol);
+      }
+      const results = await Promise.all(
+        [...groups.entries()].map(([tf, set]) =>
+          fetchIndicators([...set], tf).catch(() => null)
+        )
+      );
+      if (cancelled) return;
+      const next: Record<string, MarketIndicator> = {};
+      for (const r of results) {
+        for (const ind of r?.indicators ?? []) next[ind.symbol] = ind;
+      }
+      setIndicators(next);
+      setIndicatorsLoading(false);
+    };
+    void fetchAll();
+    const id = setInterval(fetchAll, 60_000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+    // Зависимость — только состав symbol/timeframe, а не каждый 15-секундный
+    // refresh ботов: иначе интервал пересоздавался бы постоянно.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [indicatorKey]);
 
   // ── Пользователи, зарегистрированные через Telegram ──────────────────────
   const loadUsers = useCallback(async () => {
@@ -2303,7 +2400,7 @@ export default function Dashboard() {
             ) : (
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2 md:gap-4 xl:grid-cols-4">
                 {bots.map((bot) => (
-                   <BotCard key={bot.symbol} bot={bot} onToggle={() => handleToggle(bot)} onKill={() => handleKill(bot)} onSaveConfig={handleSaveConfig} isToggling={toggling === bot.symbol} onDelete={handleDeleteBot} trades={allTradesRaw} />
+                   <BotCard key={bot.symbol} bot={bot} onToggle={() => handleToggle(bot)} onKill={() => handleKill(bot)} onSaveConfig={handleSaveConfig} isToggling={toggling === bot.symbol} onDelete={handleDeleteBot} trades={allTradesRaw} indicator={indicators[bot.symbol] ?? null} />
                 ))}
               </div>
             )}
@@ -2364,6 +2461,9 @@ export default function Dashboard() {
               </TabsTrigger>
               <TabsTrigger value="users" className="shrink-0 px-2 text-xs data-[state=active]:bg-zinc-700 sm:px-3 sm:text-sm">
                 <Users className="w-4 h-4 mr-1.5" />Пользователи
+              </TabsTrigger>
+              <TabsTrigger value="recommendations" className="shrink-0 px-2 text-xs data-[state=active]:bg-zinc-700 sm:px-3 sm:text-sm">
+                <Sparkles className="w-4 h-4 mr-1.5" />Рекомендации
               </TabsTrigger>
               <TabsTrigger value="ops" className="shrink-0 px-2 text-xs data-[state=active]:bg-zinc-700 sm:px-3 sm:text-sm">
                 <ShieldCheck className="w-4 h-4 mr-1.5" />Контроль
@@ -3125,6 +3225,13 @@ export default function Dashboard() {
                   </div>
                 </div>
               </div>
+            </TabsContent>
+            <TabsContent value="recommendations" className="mt-4">
+              <RecommendationsTab
+                indicators={Object.values(indicators)}
+                bots={bots}
+                loading={indicatorsLoading}
+              />
             </TabsContent>
             <TabsContent value="ops" className="mt-4">
               <OpsControl />
