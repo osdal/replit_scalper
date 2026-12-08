@@ -98,6 +98,7 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
   const [pcts, setPcts] = useState<Record<string, string>>({});
   const [expiredMins, setExpiredMins] = useState<Record<string, string>>({});
   const [slotRelease, setSlotRelease] = useState<Record<string, string>>({});
+  const [chainModes, setChainModes] = useState<Record<string, string>>({});
   const [loss, setLoss] = useState<Awaited<ReturnType<typeof fetchDailyLoss>> | null>(null);
   const [dd, setDd] = useState<{ drawdown_pct: number; threshold_pct: number; equity: number; reference: number; enabled: boolean } | null>(null);
   const [relay, setRelay] = useState<{ pending: number; consumed: number; skipped: number; last: any | null } | null>(null);
@@ -379,6 +380,11 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
                       ARMED
                     </span>
                   )}
+                  {String(b.chain_mode ?? "off") === "fee_addon_x2" && (
+                    <span className="rounded bg-yellow-900/40 px-1.5 py-0.5 font-mono text-[11px] text-yellow-300 border border-yellow-500/30">
+                      2x
+                    </span>
+                  )}
                 </div>
                 {armed ? (
                   <button
@@ -422,6 +428,19 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
                 >
                   <option value="manual">manual</option>
                   <option value="auto">auto</option>
+                </select>
+                <select
+                  value={chainModes[b.symbol] ?? String(b.chain_mode ?? "off")}
+                  onChange={(e) =>
+                    void run(`chain-${b.symbol}`, () =>
+                      updateConfig(b.symbol, { chain_mode: e.target.value }),
+                    )
+                  }
+                  className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs"
+                  title="chain_mode: off — обычная логика; fee_addon_x2 — удвоение позиции на каждом шаге реверс-цепочки (без конфиг-капа на нотионал)"
+                >
+                  <option value="off">off</option>
+                  <option value="fee_addon_x2">fee_addon_x2 (2×)</option>
                 </select>
               </div>
 
@@ -476,6 +495,7 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
               <th className="pr-3">armed</th>
               <th className="pr-3">relay-only</th>
               <th className="pr-3">trade_mode</th>
+              <th className="pr-3" title="chain_mode: fee_addon_x2 — удвоение позиции на каждом шаге реверс-цепочки">2x</th>
               <th className="pr-3">margin_usd (позиция = ×плечо)</th>
               <th className="pr-3">free % (маржа от своб. депозита)</th>
               <th className="pr-3">протухание, мин</th>
@@ -520,6 +540,28 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
                       <option value="manual">manual</option>
                       <option value="auto">auto</option>
                     </select>
+                  </td>
+                  <td className="pr-3">
+                    {(() => {
+                      const cm = String(b.chain_mode ?? "off");
+                      const isX2 = cm === "fee_addon_x2";
+                      return (
+                        <button
+                          className={`rounded border px-2 py-1 sm:py-0.5 font-mono text-[11px] ${isX2 ? "border-yellow-500 bg-yellow-900/30 text-yellow-300" : "border-zinc-700 text-zinc-500 hover:bg-zinc-800"}`}
+                          disabled={busy !== null}
+                          onClick={() =>
+                            void run(`chain-${b.symbol}`, () =>
+                              updateConfig(b.symbol, {
+                                chain_mode: isX2 ? "off" : "fee_addon_x2",
+                              }),
+                            )
+                          }
+                          title={`chain_mode: ${cm} (${isX2 ? "вкл: удвоение позиции на шаге реверса" : "выкл"})`}
+                        >
+                          {isX2 ? "2x" : "—"}
+                        </button>
+                      );
+                    })()}
                   </td>
                   <td className="pr-3">
                     <input
