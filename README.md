@@ -2959,11 +2959,13 @@ curl -s http://127.0.0.1:5200/health
 
 ### 27.3. Откуда данные
 
-- API: `GET /api/indicators?symbols=APTUSDT,HYPEUSDT&timeframe=5m`.
+- API: `GET /api/indicators?symbols=APTUSDT,HYPEUSDT&timeframe=4h`.
   Без `symbols` отдаёт все символы из таблицы `bots`.
 - Считается по публичным klines Binance Futures: ATR(14) по Wilder,
   EMA20 по close. Кэш ~2 минуты, запросы к Binance разнесены во времени.
-- Индикаторы считаются **на рабочем таймфрейме бота** (обычно 5m).
+- **Индикаторы для рекомендаций считаются по 4h свечам для всех символов**
+  (независимо от рабочего таймфрейма бота), чтобы значения были
+  сопоставимы между монетами.
 - Код: `artifacts/api-server/src/lib/marketIndicators.ts` и
   `artifacts/api-server/src/routes/indicators.ts`;
   UI: `artifacts/dashboard/src/RecommendationsTab.tsx` и `Dashboard.tsx`.
@@ -2971,7 +2973,7 @@ curl -s http://127.0.0.1:5200/health
 Проверка:
 
 ```bash
-curl -s "http://127.0.0.1:5001/api/indicators?symbols=APTUSDT,HYPEUSDT&timeframe=5m"
+curl -s "http://127.0.0.1:5001/api/indicators?symbols=APTUSDT,HYPEUSDT&timeframe=4h"
 ```
 
 После правок API нужно перезапустить **только** контейнер API:
@@ -2982,7 +2984,6 @@ sudo docker restart replit_scalper-api-live
 
 Дашборд (Vite) подхватывает изменения сам. Перезапуск API **не трогает
 live-ботов** — они работают отдельными процессами.
-
 ### 27.4. Ограничения
 
 - ATR-режим относительный: «LOW» у одного символа и «LOW» у другого — это
