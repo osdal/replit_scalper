@@ -57,6 +57,7 @@ interface Bot {
   max_position_pct_equity?: number;
   position_size_usd?: number;
   trade_mode?: string;
+  chain_mode?: string;
   expired_after_minutes?: number;
   max_positions?: number;
   max_positions_with_expired?: number;
@@ -291,6 +292,7 @@ function BotCard({ bot, onToggle, onKill, onSaveConfig, isToggling, onDelete, tr
       reverse_chain_max: String(bot.reverse_chain_max ?? 10),
       position_size_usd: String(bot.position_size_usd ?? 0),
       trade_mode: String(bot.trade_mode ?? "manual"),
+      chain_mode: String(bot.chain_mode ?? "off"),
     });
     setShowCfg((v) => !v);
   };
@@ -298,7 +300,7 @@ function BotCard({ bot, onToggle, onKill, onSaveConfig, isToggling, onDelete, tr
   const saveCfg = () => {
     const payload: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(cfg)) {
-      payload[k] = k === "trade_mode" ? v : Number(v);
+      payload[k] = k === "trade_mode" || k === "chain_mode" ? v : Number(v);
     }
     onSaveConfig(bot.symbol, payload);
   };
@@ -326,6 +328,15 @@ function BotCard({ bot, onToggle, onKill, onSaveConfig, isToggling, onDelete, tr
           <Badge variant={bot.is_running ? "default" : "outline"} className="text-xs">
             {bot.is_running ? "● RUNNING" : "○ STOPPED"}
           </Badge>
+          {String(bot.chain_mode ?? "off") === "fee_addon_x2" && (
+            <Badge
+              variant="secondary"
+              className="text-xs bg-yellow-900/40 text-yellow-300 border-yellow-500/30"
+              title="chain_mode: fee_addon_x2 — удвоение позиции на каждом шаге реверс-цепочки"
+            >
+              2x
+            </Badge>
+          )}
           {bot.is_running && bot.stop_requested && (
             <Badge
               variant="destructive"
@@ -540,6 +551,18 @@ function BotCard({ bot, onToggle, onKill, onSaveConfig, isToggling, onDelete, tr
                 >
                   <option value="manual">manual</option>
                   <option value="auto">auto</option>
+                </select>
+              </label>
+              <label className="flex flex-col gap-0.5">
+                <span className="text-zinc-400">chain_mode</span>
+                <select
+                  value={cfg.chain_mode ?? "off"}
+                  onChange={(e) => setCfg((c) => ({ ...c, chain_mode: e.target.value }))}
+                  className="rounded border border-zinc-700 bg-zinc-900 px-1 py-0.5"
+                  title="off — обычная логика; fee_addon_x2 — удвоение позиции на каждом шаге реверс-цепочки"
+                >
+                  <option value="off">off</option>
+                  <option value="fee_addon_x2">fee_addon_x2 (2×)</option>
                 </select>
               </label>
             </div>
