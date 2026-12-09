@@ -3225,6 +3225,7 @@ export default function Dashboard() {
                 indicators={Object.values(indicators)}
                 bots={bots}
                 loading={indicatorsLoading}
+                onChanged={() => refreshBots()}
               />
             </TabsContent>
             <TabsContent value="ops" className="mt-4">

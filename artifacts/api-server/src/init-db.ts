@@ -84,7 +84,8 @@ await db.run(sql`CREATE TABLE IF NOT EXISTS bots (
   armed INTEGER NOT NULL DEFAULT 1,
   stop_reason TEXT,
   stop_requested INTEGER NOT NULL DEFAULT 0,
-  relay_only INTEGER NOT NULL DEFAULT 0
+  relay_only INTEGER NOT NULL DEFAULT 0,
+  chain_mode TEXT NOT NULL DEFAULT 'off'
 )`);
 
 // Миграция: добавляем колонку llm_status, если её ещё нет (старые БД)
@@ -97,6 +98,7 @@ await db.run(sql`ALTER TABLE bots ADD COLUMN max_positions_with_expired INTEGER 
 await db.run(sql`ALTER TABLE bots ADD COLUMN slot_release_minutes INTEGER NOT NULL DEFAULT 360`).catch(() => { /* уже есть */ });
 await db.run(sql`ALTER TABLE bots ADD COLUMN position_loss_pct REAL NOT NULL DEFAULT 5`).catch(() => { /* уже есть */ });
 await db.run(sql`ALTER TABLE bots ADD COLUMN total_loss_pct REAL NOT NULL DEFAULT 10`).catch(() => { /* уже есть */ });
+await db.run(sql`ALTER TABLE bots ADD COLUMN chain_mode TEXT NOT NULL DEFAULT 'off'`).catch(() => { /* уже есть */ });
 
 await db.run(sql`CREATE TABLE IF NOT EXISTS trades (
   id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL,
@@ -190,6 +192,7 @@ const botExtraCols: Array<[string, string]> = [
   ["reverse_chain_max", "INTEGER NOT NULL DEFAULT 10"],
   ["max_position_notional_usd", "REAL NOT NULL DEFAULT 0"],
   ["max_position_pct_equity", "REAL NOT NULL DEFAULT 0"],
+  ["chain_mode", "TEXT NOT NULL DEFAULT 'off'"],
   ["user_id", "INTEGER"],
 ];
 for (const [col, ddl] of botExtraCols) {
@@ -598,6 +601,8 @@ for (const file of configs) {
       reverse_chain_max: (raw.reverse_chain_max as number) ?? 10,
       max_position_notional_usd: (raw.max_position_notional_usd as number) || 0,
       max_position_pct_equity: (raw.max_position_pct_equity as number) || 0,
+    chain_mode: (raw.chain_mode as string) || "off",
+      chain_mode: (raw.chain_mode as string) || "off",
       expired_after_minutes: (raw.expired_after_minutes as number) ?? 120,
       // max_positions / max_positions_with_expired — ГЛОБАЛЬНЫЕ (ENV_MAX_POSITIONS),
       // per-bot поля убраны. Не перезаписываем из YAML.
@@ -646,6 +651,7 @@ for (const file of configs) {
     reverse_chain_max: (raw.reverse_chain_max as number) ?? 10,
     max_position_notional_usd: (raw.max_position_notional_usd as number) || 0,
     max_position_pct_equity: (raw.max_position_pct_equity as number) || 0,
+    chain_mode: (raw.chain_mode as string) || "off",
     expired_after_minutes: (raw.expired_after_minutes as number) ?? 120,
       // max_positions / max_positions_with_expired — ГЛОБАЛЬНЫЕ (ENV_MAX_POSITIONS),
       // per-bot поля убраны. БД оставляет 0, читаются из env в trading.ts.

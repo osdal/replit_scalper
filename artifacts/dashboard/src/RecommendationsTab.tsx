@@ -4,9 +4,9 @@ import { Badge } from "./components/ui/badge";
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "./components/ui/table";
-import { ArrowDown, ArrowUp, Minus, Sparkles } from "lucide-react";
-import type { MarketIndicator } from "./hooks/useApi";
-
+import { ArrowDown, ArrowUp, Minus, RefreshCw, Sparkles } from "lucide-react";
+import { startBot, stopBot, type MarketIndicator } from "./hooks/useApi";
+import { Button } from "./components/ui/button";
 export interface RecommendationBot {
   symbol: string;
   mode: string;
@@ -20,6 +20,7 @@ interface Props {
   indicators: MarketIndicator[];
   bots: RecommendationBot[];
   loading?: boolean;
+  onChanged?: () => void;
 }
 
 type SortKey = "score" | "atr" | "ema" | "slope" | "symbol";
@@ -93,9 +94,26 @@ function TrendCell({ trend, value }: { trend: MarketIndicator["ema_trend"]; valu
   );
 }
 
-export default function RecommendationsTab({ indicators, bots, loading }: Props) {
+export default function RecommendationsTab({ indicators, bots, loading, onChanged }: Props) {
   const [sortKey, setSortKey] = useState<SortKey>("score");
   const [filter, setFilter] = useState<FilterKey>("all");
+  const [busyBot, setBusyBot] = useState<string | null>(null);
+
+  async function handleBotAction(symbol: string, action: "start" | "stop") {
+    setBusyBot(symbol);
+    try {
+      if (action === "start") {
+        await startBot(symbol);
+      } else {
+        await stopBot(symbol);
+      }
+      await onChanged?.();
+    } catch (e) {
+      console.error(`[Recommendations] ${action} ${symbol} failed:`, e);
+    } finally {
+      setBusyBot(null);
+    }
+  }
 
   const botBySymbol = useMemo(() => {
     const m = new Map<string, RecommendationBot>();
@@ -218,6 +236,7 @@ export default function RecommendationsTab({ indicators, bots, loading }: Props)
                   <TableHead className="text-right text-zinc-400">Наклон EMA20</TableHead>
                   <TableHead className="text-zinc-400">Бот</TableHead>
                   <TableHead className="text-zinc-400">Позиция</TableHead>
+                  <TableHead className="text-zinc-400">Управление</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -300,6 +319,35 @@ export default function RecommendationsTab({ indicators, bots, loading }: Props)
                           </Badge>
                         ) : (
                           <span className="text-zinc-600">—</span>
+                        )}
+                      </TableCell>
+                      <TableCell>
+                        {bot ? (
+                          <div className="flex gap-1">
+                            {bot.is_running ? (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                disabled={busyBot === bot.symbol}
+                                onClick={() => void handleBotAction(bot.symbol, "stop")}
+                              >
+                                {busyBot === bot.symbol ? <RefreshCw className="w-3 h-3 mr-1 animate-spin" /> : null}
+                                Стоп
+                              </Button>
+                            ) : (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                disabled={busyBot === bot.symbol}
+                                onClick={() => void handleBotAction(bot.symbol, "start")}
+                              >
+                                {busyBot === bot.symbol ? <RefreshCw className="w-3 h-3 mr-1 animate-spin" /> : null}
+                                Старт
+                              </Button>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-zinc-600 text-xs">—</span>
                         )}
                       </TableCell>
                     </TableRow>

@@ -68,6 +68,8 @@ export const botsTable = sqliteTable("bots", {
   stop_requested:     integer("stop_requested", { mode: "boolean" }).notNull().default(false),
   // Relay-only: бот не открывает собственные входы, только позиции из релея testnet.
   relay_only:         integer("relay_only", { mode: "boolean" }).notNull().default(false),
+  // Режим цепочки: "off" | "fee_addon_x2" (удвоение позиции на каждом шаге реверса).
+  chain_mode:         text("chain_mode").notNull().default("off"),
   // Runtime status
   is_running:         integer("is_running", { mode: "boolean" }).notNull().default(false),
   last_heartbeat:     text("last_heartbeat"),
