@@ -63,9 +63,8 @@ export function recommendationScore(ind: MarketIndicator, bot?: RecommendationBo
   const exposureScore = bot?.position ? 0 : 20; // 0..20
   const readinessScore = !bot ? 5
     : bot.stop_requested ? 0
-      : !bot.is_running ? 15
-        : bot.position ? 0
-          : 8; // 0..15
+      : bot.position ? 0
+        : 15; // запущен без позиции = готов к новому входу, как остановленный (0..15)
   return Math.round(trendScore + atrScore + exposureScore + readinessScore);
 }
 
@@ -365,7 +364,7 @@ export default function RecommendationsTab({ indicators, bots, loading, onChange
             <div>• сила тренда EMA20 (|наклон| за 10 баров): 0–35;</div>
             <div>• режим ATR внутри истории символа: MID 30, LOW 20, HIGH 8, нет данных 12;</div>
             <div>• отсутствие открытой позиции: +20;</div>
-            <div>• готовность бота: остановлен +15, запущен без позиции +8, ждёт флэт 0.</div>
+            <div>• готовность бота: без позиции +15 (запущен или остановлен), с позицией 0, ждёт флэт 0.</div>
             <div className="pt-1 text-zinc-500">
               Это рекомендательная эвристика для сортировки, а не сигнал к входу. Она не влияет на решения ботов.
             </div>
