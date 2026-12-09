@@ -42,30 +42,17 @@ function fmtPrice(n: number | null | undefined) {
 }
 
 /**
- * Рекомендательный балл 0..100. Это ЭВРИСТИКА для сортировки списка, не
- * торговый сигнал и не изменение логики ботов.
+ * Рекомендательный балл 0..100 — ТОЛЬКО сила тренда EMA20 на 4h.
  *
- * Основан на наблюдениях по истории (см. README):
- *  - направленный тренд EMA20 полезнее «пилы» (по тренду было +1.29 $,
- *    против тренда −8.38 $);
- *  - средний (MID) режим ATR исторически лучше крайностей;
- *  - символ без открытой позиции — более свободный кандидат;
- *  - остановленный, но готовый бот — плюс к готовности.
+ * Состояние бота (запущен/остановлен, есть ли позиция, ждёт флэт) в балл
+ * больше не входит: оно менялось от событий бота и переставляло список.
+ * ATR тоже не входит — он остаётся отдельной информационной колонкой.
+ *
+ * |наклон EMA20| за 10 баров: 2% и больше = 100 баллов.
  */
-export function recommendationScore(ind: MarketIndicator, bot?: RecommendationBot): number {
+export function recommendationScore(ind: MarketIndicator): number {
   const slope = Math.abs(ind.ema_slope_pct ?? 0);
-  const trendScore = Math.min(slope / 0.8, 1) * 35; // 0..35
-  const atrScore =
-    ind.atr_regime === "MID" ? 30
-      : ind.atr_regime === "LOW" ? 20
-        : ind.atr_regime === "HIGH" ? 8
-          : 12; // 0..30
-  const exposureScore = bot?.position ? 0 : 20; // 0..20
-  const readinessScore = !bot ? 5
-    : bot.stop_requested ? 0
-      : bot.position ? 0
-        : 15; // запущен без позиции = готов к новому входу, как остановленный (0..15)
-  return Math.round(trendScore + atrScore + exposureScore + readinessScore);
+  return Math.round(Math.min(slope / 2, 1) * 100);
 }
 
 function verdict(score: number): { label: string; cls: string } {
@@ -125,7 +112,7 @@ export default function RecommendationsTab({ indicators, bots, loading, onChange
     return indicators
       .map((ind) => {
         const bot = botBySymbol.get(ind.symbol);
-        return { ind, bot, score: recommendationScore(ind, bot) };
+        return { ind, bot, score: recommendationScore(ind) };
       })
       .filter(({ bot }) => {
         if (filter === "running") return !!bot?.is_running;
@@ -135,7 +122,13 @@ export default function RecommendationsTab({ indicators, bots, loading, onChange
         return true;
       })
       .sort((a, b) => {
-        if (sortKey === "score") return b.score - a.score || a.ind.symbol.localeCompare(b.ind.symbol);
+        if (sortKey === "score") {
+          // При равном балле (оба 100) сортируем по фактической силе наклона,
+          // чтобы внутри «сотни» первыми шли самые крутые тренды.
+          return b.score - a.score
+            || Math.abs(b.ind.ema_slope_pct ?? 0) - Math.abs(a.ind.ema_slope_pct ?? 0)
+            || a.ind.symbol.localeCompare(b.ind.symbol);
+        }
         if (sortKey === "atr") return (b.ind.atr_pct ?? -1) - (a.ind.atr_pct ?? -1) || a.ind.symbol.localeCompare(b.ind.symbol);
         if (sortKey === "ema") return Math.abs(b.ind.ema_dev_pct ?? 0) - Math.abs(a.ind.ema_dev_pct ?? 0) || a.ind.symbol.localeCompare(b.ind.symbol);
         if (sortKey === "slope") return Math.abs(b.ind.ema_slope_pct ?? 0) - Math.abs(a.ind.ema_slope_pct ?? 0) || a.ind.symbol.localeCompare(b.ind.symbol);
@@ -361,10 +354,8 @@ export default function RecommendationsTab({ indicators, bots, loading, onChange
         <details className="rounded-lg border border-zinc-800 bg-zinc-950/40 px-3 py-2 text-xs text-zinc-400">
           <summary className="cursor-pointer text-zinc-300">Как считается балл (0–100)</summary>
           <div className="mt-2 space-y-1">
-            <div>• сила тренда EMA20 (|наклон| за 10 баров): 0–35;</div>
-            <div>• режим ATR внутри истории символа: MID 30, LOW 20, HIGH 8, нет данных 12;</div>
-            <div>• отсутствие открытой позиции: +20;</div>
-            <div>• готовность бота: без позиции +15 (запущен или остановлен), с позицией 0, ждёт флэт 0.</div>
+            <div>• балл = сила тренда EMA20 на 4h: |наклон| за 10 баров, 2% и больше = 100;</div>
+            <div>• состояние бота (запущен/остановлен, позиция) и режим ATR в балл не входят — ATR показан отдельной колонкой;</div>
             <div className="pt-1 text-zinc-500">
               Это рекомендательная эвристика для сортировки, а не сигнал к входу. Она не влияет на решения ботов.
             </div>
