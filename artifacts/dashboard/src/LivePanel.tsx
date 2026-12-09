@@ -333,6 +333,7 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
   const [expiredMins, setExpiredMins] = useState<Record<string, string>>({});
   const [slotRelease, setSlotRelease] = useState<Record<string, string>>({});
   const [chainModes, setChainModes] = useState<Record<string, string>>({});
+  const [tradeModes, setTradeModes] = useState<Record<string, string>>({});
   const [loss, setLoss] = useState<Awaited<ReturnType<typeof fetchDailyLoss>> | null>(null);
   const [dd, setDd] = useState<{ drawdown_pct: number; threshold_pct: number; equity: number; reference: number; enabled: boolean } | null>(null);
   const [relay, setRelay] = useState<{ pending: number; consumed: number; skipped: number; last: any | null } | null>(null);
@@ -422,6 +423,31 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
     delete next[symbol];
     return next;
   });
+
+  /**
+   * Сохраняет сразу все редактируемые поля бота с LIVE-вкладки: trade_mode,
+   * chain_mode, маржу ($ и %), протухание и слот. Раньше каждый селект
+   * сохранялся мгновенно, а кнопки Save не было — теперь у оператора один
+   * явный «Save» на бота (и на карточке, и в строке таблицы).
+   */
+  const saveBot = (b: AnyBot) => {
+    const payload: Record<string, unknown> = {
+      trade_mode: tradeModes[b.symbol] ?? b.trade_mode ?? "manual",
+      chain_mode: chainModes[b.symbol] ?? String(b.chain_mode ?? "off"),
+      position_size_usd: Number(sizes[b.symbol] ?? b.position_size_usd ?? 0) || 0,
+      position_size_pct: Number(pcts[b.symbol] ?? b.position_size_pct ?? 1) || 0,
+      expired_after_minutes: Number(expiredMins[b.symbol] ?? b.expired_after_minutes ?? 120) || 0,
+      slot_release_minutes: Number(slotRelease[b.symbol] ?? b.slot_release_minutes ?? 360) || 0,
+    };
+    void run(`save-${b.symbol}`, () => updateConfig(b.symbol, payload), () => {
+      clearDraft(setSizes, b.symbol);
+      clearDraft(setPcts, b.symbol);
+      clearDraft(setExpiredMins, b.symbol);
+      clearDraft(setSlotRelease, b.symbol);
+      clearDraft(setTradeModes, b.symbol);
+      clearDraft(setChainModes, b.symbol);
+    });
+  };
 
   const applyGlobalLimits = async () => {
     const maxPos = Number(globalMaxPos);
@@ -653,29 +679,33 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
                   {relayOnly ? "relay-only" : "own"}
                 </button>
                 <select
-                  value={b.trade_mode ?? "manual"}
-                  onChange={(e) =>
-                    void run(`mode-${b.symbol}`, () => updateConfig(b.symbol, { trade_mode: e.target.value }))
-                  }
+                  value={tradeModes[b.symbol] ?? b.trade_mode ?? "manual"}
+                  onChange={(e) => setTradeModes((s) => ({ ...s, [b.symbol]: e.target.value }))}
                   className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs"
-                  title="manual — входы только вручную/по relay, auto — по сигналам стратегии"
+                  title="manual — входы только вручную/по relay, auto — по сигналам стратегии. Применяется по кнопке Save."
                 >
                   <option value="manual">manual</option>
                   <option value="auto">auto</option>
                 </select>
                 <select
                   value={chainModes[b.symbol] ?? String(b.chain_mode ?? "off")}
-                  onChange={(e) =>
-                    void run(`chain-${b.symbol}`, () =>
-                      updateConfig(b.symbol, { chain_mode: e.target.value }),
-                    )
-                  }
+                  onChange={(e) => setChainModes((s) => ({ ...s, [b.symbol]: e.target.value }))}
                   className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs"
-                  title="chain_mode: off — обычная логика; fee_addon_x2 — удвоение позиции на каждом шаге реверс-цепочки (без конфиг-капа на нотионал)"
+                  title="chain_mode: off — обычная логика; fee_addon_x2 — удвоение позиции на каждом шаге реверс-цепочки (без конфиг-капа на нотионал). Применяется по кнопке Save."
                 >
                   <option value="off">off</option>
                   <option value="fee_addon_x2">fee_addon_x2 (2×)</option>
                 </select>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="border-emerald-600 text-emerald-300 hover:bg-emerald-900/30"
+                  disabled={busy !== null}
+                  onClick={() => saveBot(b)}
+                  title="Сохранить все поля этого бота: trade_mode, chain_mode, маржу, протухание, слот"
+                >
+                  {busy === `save-${b.symbol}` ? "Saving..." : "Save"}
+                </Button>
               </div>
 
               <div className="mt-3 grid grid-cols-2 gap-2">
@@ -749,7 +779,7 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
               <th className="pr-3">протухание, мин</th>
               <th className="pr-3" title="Через сколько минут позиция перестаёт занимать слот max_positions (не закрывается)">слот, мин</th>
               <th className="pr-3" title="Изменить объём позиции (добавить / уменьшить)">Объём</th>
-              <th className="pr-3">actions</th>
+              <th className="pr-3">save / actions</th>
             </tr>
           </thead>
           <tbody>
@@ -780,11 +810,10 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
                   </td>
                   <td className="pr-3">
                     <select
-                      value={b.trade_mode ?? "manual"}
-                      onChange={(e) =>
-                        void run(`mode-${b.symbol}`, () => updateConfig(b.symbol, { trade_mode: e.target.value }))
-                      }
+                      value={tradeModes[b.symbol] ?? b.trade_mode ?? "manual"}
+                      onChange={(e) => setTradeModes((s) => ({ ...s, [b.symbol]: e.target.value }))}
                       className="rounded border border-zinc-700 bg-zinc-900 px-1 py-1 sm:py-0.5"
+                      title="manual — входы только вручную/по relay, auto — по сигналам стратегии. Применяется по кнопке Save."
                     >
                       <option value="manual">manual</option>
                       <option value="auto">auto</option>
@@ -792,19 +821,14 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
                   </td>
                   <td className="pr-3">
                     {(() => {
-                      const cm = String(b.chain_mode ?? "off");
+                      const cm = chainModes[b.symbol] ?? String(b.chain_mode ?? "off");
                       const isX2 = cm === "fee_addon_x2";
                       return (
                         <select
                           value={cm}
-                          disabled={busy !== null}
-                          onChange={(e) =>
-                            void run(`chain-${b.symbol}`, () =>
-                              updateConfig(b.symbol, { chain_mode: e.target.value }),
-                            )
-                          }
+                          onChange={(e) => setChainModes((s) => ({ ...s, [b.symbol]: e.target.value }))}
                           className={`rounded border px-1 py-1 font-mono text-[11px] sm:py-0.5 ${isX2 ? "border-yellow-500 bg-yellow-900/30 text-yellow-300" : "border-zinc-700 bg-zinc-900 text-zinc-400"}`}
-                          title="chain_mode: off — обычная логика; fee_addon_x2 — удвоение позиции на каждом шаге реверс-цепочки"
+                          title="chain_mode: off — обычная логика; fee_addon_x2 — удвоение позиции на каждом шаге реверс-цепочки. Применяется по кнопке Save."
                         >
                           <option value="off">off</option>
                           <option value="fee_addon_x2">2x</option>
@@ -904,23 +928,33 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
                     )}
                   </td>
                   <td className="pr-3">
-                    {armed ? (
+                    <div className="flex items-center gap-1">
                       <button
-                        className="rounded border border-zinc-700 px-2 py-1 sm:py-0.5 hover:bg-zinc-800 disabled:opacity-50"
+                        className="rounded border border-emerald-600 px-2 py-1 text-emerald-300 hover:bg-emerald-900/30 disabled:opacity-50 sm:py-0.5"
                         disabled={busy !== null}
-                        onClick={() => void run(`disarm-${b.symbol}`, () => disarmBot(b.symbol))}
+                        onClick={() => saveBot(b)}
+                        title="Сохранить все поля этого бота: trade_mode, chain_mode, маржу, протухание, слот"
                       >
-                        Disarm
+                        {busy === `save-${b.symbol}` ? "..." : "Save"}
                       </button>
-                    ) : (
-                      <button
-                        className="rounded border border-red-600 px-2 py-1 sm:py-0.5 text-red-300 hover:bg-red-900/40 disabled:opacity-50"
-                        disabled={busy !== null}
-                        onClick={() => void run(`arm-${b.symbol}`, () => armBot(b.symbol))}
-                      >
-                        Arm
-                      </button>
-                    )}
+                      {armed ? (
+                        <button
+                          className="rounded border border-zinc-700 px-2 py-1 sm:py-0.5 hover:bg-zinc-800 disabled:opacity-50"
+                          disabled={busy !== null}
+                          onClick={() => void run(`disarm-${b.symbol}`, () => disarmBot(b.symbol))}
+                        >
+                          Disarm
+                        </button>
+                      ) : (
+                        <button
+                          className="rounded border border-red-600 px-2 py-1 sm:py-0.5 text-red-300 hover:bg-red-900/40 disabled:opacity-50"
+                          disabled={busy !== null}
+                          onClick={() => void run(`arm-${b.symbol}`, () => armBot(b.symbol))}
+                        >
+                          Arm
+                        </button>
+                      )}
+                    </div>
                   </td>
                 </tr>
               );
