@@ -46,6 +46,10 @@ const REGIME_WINDOW = 200;
 // но не раздувает вес запросов klines.
 const BARS = 400;
 const CACHE_TTL_MS = 120_000;
+// Ошибку (Binance rate-limit/сеть) кэшируем ненадолго: иначе каждый 60-секундный
+// опрос UI заново дёргает REST, а при сбое на одном символе балл скачет к
+// «нет данных» и обратно.
+const ERROR_CACHE_TTL_MS = 30_000;
 const MAX_CONCURRENT = 4;
 const STAGGER_MS = 150;
 
@@ -119,19 +123,32 @@ function computeIndicator(
   timeframe: string,
   klines: any[]
 ): SymbolIndicator {
-  const n = klines.length;
+  // Binance klines включают текущую, ещё НЕ закрытую свечу: её high/low/close
+  // меняются каждым тиком. Если считать EMA20/ATR по ней, то рекомендательный
+  // балл и порядок строк «прыгают» каждые 2 минуты (кэш), хотя таймфрейм 4h.
+  // Поэтому метрики считаем только по закрытым барам (close_time < now), а
+  // price оставляем живой — он нужен для отображения текущей цены.
+  const now = Date.now();
+  const closed = klines.filter((k) => {
+    const closeTime = Number(k?.[6]);
+    return Number.isFinite(closeTime) && closeTime < now;
+  });
+  const bars = closed.length >= ATR_PERIOD + EMA_PERIOD + 2 ? closed : klines;
+  const n = bars.length;
   if (n < ATR_PERIOD + EMA_PERIOD + 2) {
     throw new Error(`not enough bars: ${n}`);
   }
 
-  const highs = klines.map((k) => Number(k[2]));
-  const lows = klines.map((k) => Number(k[3]));
-  const closes = klines.map((k) => Number(k[4]));
+  const highs = bars.map((k) => Number(k[2]));
+  const lows = bars.map((k) => Number(k[3]));
+  const closes = bars.map((k) => Number(k[4]));
   if (closes.some((v) => !Number.isFinite(v) || v <= 0)) {
     throw new Error("bad close values");
   }
 
-  const price = closes[n - 1];
+  const lastClose = closes[n - 1];
+  const liveClose = Number(klines[klines.length - 1]?.[4]);
+  const price = Number.isFinite(liveClose) && liveClose > 0 ? liveClose : lastClose;
   const atrSeries = atrAtClose(highs, lows, closes, ATR_PERIOD);
   const atrPctSeries: number[] = [];
   for (let i = ATR_PERIOD; i < n; i++) {
@@ -201,7 +218,10 @@ export async function getSymbolIndicator(
 
   const key = `${sym}|${tf}`;
   const cached = cache.get(key);
-  if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.value;
+  if (cached) {
+    const ttl = cached.value.error ? ERROR_CACHE_TTL_MS : CACHE_TTL_MS;
+    if (Date.now() - cached.at < ttl) return cached.value;
+  }
 
   const existing = inflight.get(key);
   if (existing) return existing;
@@ -215,7 +235,9 @@ export async function getSymbolIndicator(
     } catch (e) {
       const message = (e as Error)?.message ?? String(e);
       logger.warn({ symbol: sym, timeframe: tf, err: message }, "[indicators] failed");
-      return emptyIndicator(sym, tf, message);
+      const value = emptyIndicator(sym, tf, message);
+      cache.set(key, { at: Date.now(), value });
+      return value;
     } finally {
       inflight.delete(key);
     }
