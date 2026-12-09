@@ -795,20 +795,20 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
                       const cm = String(b.chain_mode ?? "off");
                       const isX2 = cm === "fee_addon_x2";
                       return (
-                        <button
-                          className={`rounded border px-2 py-1 sm:py-0.5 font-mono text-[11px] ${isX2 ? "border-yellow-500 bg-yellow-900/30 text-yellow-300" : "border-zinc-700 text-zinc-500 hover:bg-zinc-800"}`}
+                        <select
+                          value={cm}
                           disabled={busy !== null}
-                          onClick={() =>
+                          onChange={(e) =>
                             void run(`chain-${b.symbol}`, () =>
-                              updateConfig(b.symbol, {
-                                chain_mode: isX2 ? "off" : "fee_addon_x2",
-                              }),
+                              updateConfig(b.symbol, { chain_mode: e.target.value }),
                             )
                           }
-                          title={`chain_mode: ${cm} (${isX2 ? "вкл: удвоение позиции на шаге реверса" : "выкл"})`}
+                          className={`rounded border px-1 py-1 font-mono text-[11px] sm:py-0.5 ${isX2 ? "border-yellow-500 bg-yellow-900/30 text-yellow-300" : "border-zinc-700 bg-zinc-900 text-zinc-400"}`}
+                          title="chain_mode: off — обычная логика; fee_addon_x2 — удвоение позиции на каждом шаге реверс-цепочки"
                         >
-                          {isX2 ? "2x" : "—"}
-                        </button>
+                          <option value="off">off</option>
+                          <option value="fee_addon_x2">2x</option>
+                        </select>
                       );
                     })()}
                   </td>
