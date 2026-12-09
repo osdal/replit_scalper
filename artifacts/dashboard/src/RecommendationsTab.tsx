@@ -107,7 +107,8 @@ export default function RecommendationsTab({ indicators, bots, loading, onChange
       } else {
         await stopBot(symbol);
       }
-      await onChanged?.();
+      // Не вызываем refreshBots() здесь — он может иметь побочные эффекты на
+      // все боты. Список обновится сам через обычный интервал опроса (15с).
     } catch (e) {
       console.error(`[Recommendations] ${action} ${symbol} failed:`, e);
     } finally {
