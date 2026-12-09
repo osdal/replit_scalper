@@ -1,5 +1,21 @@
 import { useEffect, useRef, useState, Component, ReactNode, type Dispatch, type SetStateAction } from "react";
-import { armBot, disarmBot, closeAllLive, fetchDailyLoss, fetchDrawdown, fetchRelayStats, setRelayOnly, updateConfig, fetchTradingStatus, updateGlobalLimits } from "./hooks/useApi";
+import { RefreshCw } from "lucide-react";
+import {
+  armBot,
+  disarmBot,
+  closeAllLive,
+  fetchDailyLoss,
+  fetchDrawdown,
+  fetchRelayStats,
+  setRelayOnly,
+  updateConfig,
+  fetchTradingStatus,
+  updateGlobalLimits,
+  scalePreview,
+  scaleExecute,
+  scaleReducePreview,
+  scaleReduceExecute,
+} from "./hooks/useApi";
 import { fmtKyivTime } from "./lib/kyivTime";
 import { Button } from "./components/ui/button";
 
@@ -41,6 +57,16 @@ type AnyBot = {
   slot_release_minutes?: number;
   position_loss_pct?: number;
   total_loss_pct?: number;
+  position?: {
+    direction: string;
+    entry_price: number;
+    total_qty: number;
+    remaining_qty: number;
+    sl_price?: number;
+    tp1_price?: number;
+    tp2_price?: number;
+    tp1_hit?: boolean;
+  } | null;
 };
 
 /**
@@ -92,8 +118,216 @@ function NumField({
   );
 }
 
+function fmtPrice(n: number | null | undefined) {
+  if (n == null || !Number.isFinite(n)) return "0";
+  const abs = Math.abs(n);
+  if (abs >= 1000) return n.toFixed(2);
+  if (abs >= 1) return n.toFixed(4);
+  if (abs >= 0.01) return n.toFixed(5);
+  return n.toPrecision(6);
+}
+
+/**
+ * Модалка изменения объёма позиции (добавка / убавление), дублирует логику из
+ * вкладки сделок (Dashboard.tsx → ScaleVolumeModal). Открывается по кнопке
+ * «Объём» на карточке бота и в строке десктоп-таблицы LivePanel.
+ */
+function ScaleVolumeModal({
+  bot,
+  onClose,
+}: {
+  bot: AnyBot;
+  onClose: () => void;
+}) {
+  const [amount, setAmount] = useState("");
+  const [mode, setMode] = useState<"add" | "reduce">("add");
+  const [preview, setPreview] = useState<{ ok: boolean; error?: string; plan?: any; before?: any; after?: any; warnings?: string[] } | null>(null);
+  const [done, setDone] = useState<{ ok: boolean; after?: any; warnings?: string[] } | null>(null);
+  const [busy, setBusy] = useState<"preview" | "execute" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const pos = bot.position;
+  const amountNum = Number(amount);
+  const amountValid = Number.isFinite(amountNum) && amountNum > 0;
+  const isReduce = mode === "reduce";
+  const symbol = bot.symbol;
+
+  const resetCalc = () => { setPreview(null); setDone(null); setError(null); };
+
+  async function handlePreview() {
+    if (!amountValid) { setError("Введите сумму больше 0"); return; }
+    setBusy("preview"); setError(null); setPreview(null); setDone(null);
+    try {
+      const r = isReduce
+        ? await scaleReducePreview(symbol, amountNum)
+        : await scalePreview(symbol, amountNum);
+      if (!r.ok) setError(r.error || "Не удалось пересчитать");
+      else setPreview(r);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleExecute() {
+    if (!preview || !amountValid) return;
+    setBusy("execute"); setError(null);
+    try {
+      const r = isReduce
+        ? await scaleReduceExecute(symbol, amountNum)
+        : await scaleExecute(symbol, amountNum);
+      if (!r.ok) setError(r.error || "Не удалось выполнить");
+      else setDone(r);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const before = preview?.before;
+  const plan = preview?.plan;
+  const after = done?.after;
+  const warnings = done?.warnings ?? preview?.warnings ?? [];
+
+  const afterLabel = isReduce ? "После убавления" : "После добавки";
+
+  const usd = (v?: number | null) =>
+    v == null ? "—" : `${v < 0 ? "−" : ""}$${Math.abs(v).toFixed(2)}`;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={onClose}>
+      <div
+        className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-zinc-700 bg-zinc-900 shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
+          <div>
+            <h3 className="text-base font-semibold text-zinc-100">
+              {isReduce ? "Уменьшить объём" : "Добавить объём"} · {symbol}
+            </h3>
+            <p className="text-xs text-zinc-500">
+              {pos?.direction} · текущий вход ${fmtPrice(pos?.entry_price ?? 0)} · объём {pos?.remaining_qty ?? "—"}
+            </p>
+          </div>
+          <Button variant="outline" size="sm" onClick={onClose}>Закрыть</Button>
+        </div>
+
+        <div className="space-y-4 p-5">
+          <div className="space-y-2">
+            <div className="flex items-center gap-2">
+              <label className="text-xs text-zinc-400">Режим:</label>
+              <div className="inline-flex items-center border border-zinc-700 rounded-md bg-zinc-950">
+                <button
+                  onClick={() => { setMode("add"); resetCalc(); }}
+                  className={`px-3 py-1 text-xs text-zinc-300 transition-colors ${
+                    isReduce ? "text-zinc-500 bg-zinc-900" : "bg-emerald-900/20 text-emerald-300"
+                  }`}
+                >Добавить</button>
+                <button
+                  onClick={() => { setMode("reduce"); resetCalc(); }}
+                  className={`px-3 py-1 text-xs text-zinc-300 transition-colors ${
+                    isReduce ? "bg-emerald-900/20 text-emerald-300" : "text-zinc-500 bg-zinc-900"
+                  }`}
+                >Уменьшить</button>
+              </div>
+            </div>
+            <label className="text-xs text-zinc-400">
+              Сумма {isReduce ? "убавления" : "добавки"}, USDT (это размер позиции, не маржа)
+            </label>
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                placeholder={isReduce ? "например 10" : "например 5"}
+                value={amount}
+                onChange={(e) => { setAmount(e.target.value); resetCalc(); }}
+                className="rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-sky-500 focus:outline-none sm:w-48"
+              />
+              <Button size="sm" onClick={() => void handlePreview()} disabled={!amountValid || busy !== null}>
+                {busy === "preview" ? <RefreshCw className="w-4 h-4 mr-1.5 animate-spin" /> : <RefreshCw className="w-4 h-4 mr-1.5" />}
+                Пересчитать
+              </Button>
+            </div>
+            <p className="text-[11px] text-zinc-500">
+              Сначала «Пересчитать» — увидите новые SL/TP и расстояние до цены. Кнопка отправки появится только после расчёта.
+              {isReduce && " Остаток позиции должен остаться больше 0."}
+            </p>
+          </div>
+
+          {plan && before && (
+            <div className="rounded border border-zinc-700 bg-zinc-950/40 p-3">
+              <table className="w-full text-xs text-zinc-300">
+                <tbody>
+                  <tr>
+                    <td className="pr-4">Средний вход</td>
+                    <td className="text-right">${fmtPrice(before.entry)}</td>
+                    <td className="text-right">${fmtPrice(plan.new_entry)}</td>
+                  </tr>
+                  <tr>
+                    <td className="pr-4">Объём</td>
+                    <td className="text-right">${before.qty ?? "—"}</td>
+                    <td className="text-right">${plan.new_qty ?? "—"}</td>
+                  </tr>
+                  <tr>
+                    <td className="pr-4">Убыток по позиции при SL, $</td>
+                    <td className="text-right">{usd(before.position_loss_usd)}</td>
+                    <td className="text-right">{usd(plan.new_position_loss_usd)}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {preview && !plan && busy === null && (
+            <div className="text-[11px] text-zinc-500">Нажмите «Пересчитать», чтобы увидеть план.</div>
+          )}
+
+          {error && (
+            <div className="text-[11px] text-red-400">{error}</div>
+          )}
+
+          {busy === "execute" && (
+            <div className="text-[11px] text-zinc-500">Выполняется…</div>
+          )}
+
+          {done && (
+            <div className="rounded border border-emerald-500/40 bg-emerald-500/10 p-3">
+              <p className="text-xs text-emerald-300">
+                {isReduce
+                  ? `Объём уменьшен до ${after?.qty ?? "—"}, вход ${fmtPrice(after?.entry)}, SL ${fmtPrice(after?.sl)}, TP ${fmtPrice(after?.tp)}.`
+                  : `Объём ${after?.qty ?? "—"}, вход ${fmtPrice(after?.entry)}, SL ${fmtPrice(after?.sl)}, TP ${fmtPrice(after?.tp)}.`}
+              </p>
+              {warnings.length > 0 && (
+                <ul className="text-xs text-yellow-300 mt-1 list-disc list-inside space-y-0.5">
+                  {warnings.map((w, i) => <li key={i}>{w}</li>)}
+                </ul>
+              )}
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-3">
+            <Button variant="outline" size="sm" onClick={onClose} disabled={busy !== null}>
+              Закрыть
+            </Button>
+            {plan && preview && amountValid && busy === null && (
+              <Button size="sm" onClick={handleExecute} disabled={busy !== null}>
+                {busy === "execute" ? <RefreshCw className="w-4 h-4 mr-1.5 animate-spin" /> : <RefreshCw className="w-4 h-4 mr-1.5" />}
+                Выполнить
+              </Button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChanged: () => void }) {
   const [busy, setBusy] = useState<string | null>(null);
+  const [scaleTrade, setScaleTrade] = useState<AnyBot | null>(null);
   const [sizes, setSizes] = useState<Record<string, string>>({});
   const [pcts, setPcts] = useState<Record<string, string>>({});
   const [expiredMins, setExpiredMins] = useState<Record<string, string>>({});
@@ -481,6 +715,20 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
                   title="Через сколько минут позиция перестаёт занимать слот max_positions. 0 = никогда. Позиция при этом НЕ закрывается."
                 />
               </div>
+              {b.position && (
+                <button
+                  className={`mt-2 rounded border px-3 py-1.5 text-xs ${
+                    b.position.direction === "LONG"
+                      ? "border-emerald-500 bg-emerald-900/20 text-emerald-300"
+                      : "border-red-500 bg-red-900/20 text-red-300"
+                  }`}
+                  disabled={busy !== null}
+                  onClick={() => void run(`volume-${b.symbol}`, () => setScaleTrade(b))}
+                  title="Изменить объём позиции (добавить / уменьшить), как на вкладке сделок"
+                >
+                  Объём
+                </button>
+              )}
             </div>
           );
         })}
@@ -500,6 +748,7 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
               <th className="pr-3">free % (маржа от своб. депозита)</th>
               <th className="pr-3">протухание, мин</th>
               <th className="pr-3" title="Через сколько минут позиция перестаёт занимать слот max_positions (не закрывается)">слот, мин</th>
+              <th className="pr-3" title="Изменить объём позиции (добавить / уменьшить)">Объём</th>
               <th className="pr-3">actions</th>
             </tr>
           </thead>
@@ -639,6 +888,22 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
                     </button>
                   </td>
                   <td className="pr-3">
+                    {b.position && (
+                      <button
+                        className={`rounded border px-2 py-1 sm:py-0.5 font-mono text-[11px] ${
+                          b.position.direction === "LONG"
+                            ? "border-emerald-500 bg-emerald-900/20 text-emerald-300"
+                            : "border-red-500 bg-red-900/20 text-red-300"
+                        }`}
+                        disabled={busy !== null}
+                        onClick={() => void run(`volume-${b.symbol}`, () => setScaleTrade(b))}
+                        title="Изменить объём позиции (добавить / уменьшить)"
+                      >
+                        Объём
+                      </button>
+                    )}
+                  </td>
+                  <td className="pr-3">
                     {armed ? (
                       <button
                         className="rounded border border-zinc-700 px-2 py-1 sm:py-0.5 hover:bg-zinc-800 disabled:opacity-50"
@@ -664,6 +929,10 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
         </table>
       </div>
     </div>
+
+    {scaleTrade && (
+      <ScaleVolumeModal bot={scaleTrade} onClose={() => setScaleTrade(null)} />
+    )}
     </LivePanelErrorBoundary>
   );
 }
