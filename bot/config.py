@@ -99,8 +99,10 @@ class Config:
                                            # ровно в безубыток: Qh = Qo * |E - P3| / |S - P3|.
     reverse_sl_pct: float = 1.0            # Виртуальный SL обратной ноги от её входа: reverse SHORT
                                            # sl = E_rev*(1+pct/100), reverse LONG sl = E_rev*(1-pct/100).
-    reverse_chain_max: int = 10            # Макс. шагов reverse за цикл. 0 = БЕЗ ЛИМИТА (добавляем
-                                            # ногу сколько нужно). step >= max → нет нового плеча, force-close.
+    # Глубина reverse-цепочки НЕ ограничена. Раньше здесь были reverse_chain_max
+    # и chain_max_depth; ограничения убраны: единственный лимит — глобальный
+    # max_position_loss_pct (cumulative loss cap). Ключи в старых config_*.yaml
+    # игнорируются.
     reverse_fee_buffer_pct: float = 0.0   # Опциональная ДОП. маржа к окну безубытка сверх явных комиссий:
                                            # w = reverse_breakeven_pct + reverse_fee_buffer_pct.
                                            # Комиссии теперь учитываются явно (taker_fee_pct) в unified
@@ -109,7 +111,6 @@ class Config:
     chain_mode: str = "off"               # "off" | "fee_addon_x2". "fee_addon_x2": позиция k+1 =
                                            # 2 x |S_total_k| (без конфиг-капа), TP = комиссии +
                                            # addon на нотионал ПОЗИЦИИ + накопленный убыток цикла, SL = sl_pct.
-    chain_max_depth: int = 5              # fee_addon_x2: макс. ГЛУБИНА цепочки (ног). 5 → шаги 0..4.
     chain_addon_per_10usd: float = 0.02   # fee_addon_x2: addon USD на каждые $10 нотионала ПОЗИЦИИ
                                            # (0.02 → 0.2% позиции).
     atr_tp_multiplier: float = 2.0         # RR для ATR-стопов: TP = atr_tp_multiplier * SL (2.0 = RR 2:1)
@@ -209,9 +210,9 @@ HOT_RELOAD_FIELDS = frozenset({
     "expired_after_minutes", "max_positions", "max_positions_with_expired",
     "slot_release_minutes",
     # Reverse-цепочка и комиссии.
-    "reverse_chain_max", "reverse_breakeven_pct", "reverse_sl_pct",
+    "reverse_breakeven_pct", "reverse_sl_pct",
     "reverse_profit_pct", "reverse_fee_buffer_pct", "taker_fee_pct", "maker_fee_pct",
-    "chain_mode", "chain_max_depth", "chain_addon_per_10usd",
+    "chain_mode", "chain_addon_per_10usd",
     "exchange_sl_backstop_enabled", "exchange_sl_backstop_pct",
     # LLM-фильтр (влияет только на новые сигналы).
     "llm_enabled", "llm_mock", "llm_confidence_threshold", "llm_calls_per_min",
@@ -314,16 +315,17 @@ def chain_mode_x2(cfg: "Config") -> bool:
 
 
 def chain_max_steps(cfg: "Config") -> int:
-    """Лимит ШАГОВ reverse-цепочки (0 = без лимита).
+    """Глубина reverse-цепочки НЕ ограничена.
 
-    fee_addon_x2 задаёт глубину в ногах (chain_max_depth): depth = step + 1,
-    поэтому максимум шагов = depth - 1. Остальные символы используют
-    reverse_chain_max как раньше.
+    Раньше здесь был лимит шагов (reverse_chain_max / chain_max_depth). Он
+    убран: цепочка добавляет ногу, пока цикл не закроет единственный лимит —
+    глобальный max_position_loss_pct (cumulative loss cap) — либо пока нога не
+    сможет открыться (маржа/биржа) и цикл закрывается принудительно.
+
+    Возвращает 0 (в коде 0 = «без лимита»). Функция оставлена, чтобы не менять
+    все вызовы в main.py/order_manager.py.
     """
-    if chain_mode_x2(cfg):
-        depth = int(getattr(cfg, "chain_max_depth", 5) or 0)
-        return 0 if depth <= 0 else max(0, depth - 1)
-    return int(getattr(cfg, "reverse_chain_max", 10) or 0)
+    return 0
 
 
 def reverse_w_pct_for_step(cfg: "Config", step: int) -> float:

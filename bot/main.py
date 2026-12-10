@@ -1612,8 +1612,8 @@ async def _backstop_chain_cum_cap(
 
     Та же логика, что в виртуальной SL-ветке, но `fresh=True` и уже посчитанный
     `cycle_net`: порог = ref*pct/100 (единственный лимит — глобальный
-    max_position_loss_pct из дашборда). Глубина цепочки
-    (chain_max_steps) проверяется отдельно вызывающим.
+    max_position_loss_pct из дашборда). Глубины цепочки нет: chain_max_steps
+    всегда 0 (без лимита).
     """
     try:
         _CUM_CAP.pct = _resolve_cum_loss_pct()
@@ -2880,15 +2880,16 @@ async def _run_live_or_paper(
                 hit, current_price, candle_time_ms, closed_by=closed_by
             )
             # Если reverse-нога закрылась по TP1, но суммарный PnL цикла всё ещё
-            # в минусе и цепочка не достигла лимита шагов — открываем следующую
-            # ногу реверса вместо окончательного закрытия цикла.
+            # в минусе — открываем следующую ногу реверса вместо окончательного
+            # закрытия цикла. Глубины цепочки нет: chain_max_steps всегда 0
+            # (0 = без лимита), единственный ограничитель — max_position_loss_pct.
             if pos.is_reverse and pnl < 0:
                 chain_step = int(getattr(pos, "reverse_chain_step", 0) or 0)
                 chain_max = chain_max_steps(cfg)
-                if chain_max > 0 and chain_step < chain_max:
+                if chain_max <= 0 or chain_step < chain_max:
                     log.info(
                         f"[REVERSE] TP1 hit on reverse leg but total PnL {pnl:+.4f} < 0, "
-                        f"step={chain_step} < chain_max={chain_max} — opening next leg"
+                        f"step={chain_step} — opening next leg"
                     )
                     orig_trade_id = getattr(tracker, "_trade_id", None)
                     preset_before = getattr(pos, 'preset', None)
@@ -3355,7 +3356,7 @@ async def _run_live_or_paper(
                             tracker.position.backstop_algo_id = order_mgr.backstop_algo_id
                             tracker._save_state()
                     events.info(
-                        f"REVERSE_CHAIN_OPEN | step={chain_step + 1}/{chain_max} "
+                        f"REVERSE_CHAIN_OPEN | step={chain_step + 1} "
                         f"{new_dir} entry={rev_entry:.4f} qty={rev_qty:.6f} tp={rev_tp:.4f} "
                         f"N={N} net_realized={NET_REALIZED}"
                     )
@@ -3368,6 +3369,9 @@ async def _run_live_or_paper(
                     # Cap исчерпан или шаг не открылся — принудительно закрываем
                     # весь нетто. Cap → отдельная метка REVERSE_CHAIN_STOP.
                     cap_reached = chain_max > 0 and chain_step >= chain_max
+                    # Глубины цепочки нет (chain_max_steps = 0) → cap_reached здесь
+                    # всегда False; True выставляется ниже, только если reverse
+                    # стабильно не открывается (retry exhausted).
                     closed_by = "chain_stop" if cap_reached else "market"
                     # FIX 2: не-cap означает, что reverse реально не открылся
                     # (nothing to hedge / ошибка). Если позиция ещё не во флэте —
@@ -3402,12 +3406,12 @@ async def _run_live_or_paper(
                             if not _persistent:
                                 log.warning(
                                     f"[REVERSE] reverse skipped and position not flat | "
-                                    f"step={chain_step}/{chain_max} N={N} "
+                                    f"step={chain_step} N={N} "
                                     f"attempt={_fails} over {int(_now - _first_ts)}s — "
                                     f"leaving trade row untouched"
                                 )
                                 events.warning(
-                                    f"REVERSE_SKIP | step={chain_step}/{chain_max} N={N} "
+                                    f"REVERSE_SKIP | step={chain_step} N={N} "
                                     f"attempt={_fails} over {int(_now - _first_ts)}s "
                                     f"— reverse skipped, position not flat, row untouched"
                                 )
@@ -3441,34 +3445,34 @@ async def _run_live_or_paper(
                             # принудительно закрываем цикл.
                             log.error(
                                 f"[REVERSE] chain open failed {_fails}x over "
-                                f"{int(_now - _first_ts)}s (step={chain_step}/{chain_max} "
+                                f"{int(_now - _first_ts)}s (step={chain_step} "
                                 f"N={N}) — force-closing to stop retry loop"
                             )
                             events.warning(
-                                f"REVERSE_CHAIN_RETRY_EXHAUSTED | step={chain_step}/{chain_max} "
+                                f"REVERSE_CHAIN_RETRY_EXHAUSTED | step={chain_step} "
                                 f"N={N} attempts={_fails} — force-closing"
                             )
                             _REVERSE_CHAIN_FAILS.pop(cfg.symbol, None)
                             cap_reached = True
-                            # Отличаем «исчерпан лимит шагов» от «следующая нога не
-                            # открылась» — в БД уйдёт cycle_close_reason=chain_failed.
+                            # Новая нога так и не открылась — в БД уйдёт
+                            # cycle_close_reason=chain_failed (лимита глубины нет).
                             closed_by = "chain_failed"
-                    # FIX 3: явная метка REVERSE_CHAIN_STOP при force-close по cap
-                    # (раньше она ставилась только в DB-метку).
+                    # FIX 3: явная метка REVERSE_CHAIN_STOP при force-close, когда
+                    # следующую ногу открыть не удалось (retry exhausted).
                     if cap_reached:
                         log.info(
-                            f"REVERSE_CHAIN_STOP | step={chain_step}/{chain_max} "
+                            f"REVERSE_CHAIN_STOP | step={chain_step} "
                             f"N={N} net_realized={NET_REALIZED} P={trigger_p} "
-                            f"— chain limit reached, force-closing"
+                            f"— next leg not opened, force-closing"
                         )
                         events.info(
-                            f"REVERSE_CHAIN_STOP | step={chain_step}/{chain_max} "
+                            f"REVERSE_CHAIN_STOP | step={chain_step} "
                             f"N={N} net_realized={NET_REALIZED} P={trigger_p} "
-                            f"— chain limit reached, force-closing"
+                            f"— next leg not opened, force-closing"
                         )
                     events.warning(
-                        f"[REVERSE] chain {'limit reached' if cap_reached else 'open failed'} "
-                        f"(step={chain_step}/{chain_max}) — force-closing {pos.direction}"
+                        f"[REVERSE] chain open failed (step={chain_step}) "
+                        f"— force-closing {pos.direction}"
                     )
                     try:
                         await order_mgr.cancel_all_tp_sl(pos.direction, mode=pos_mode)
@@ -3977,7 +3981,7 @@ async def _run_live_or_paper(
                                             # Cumulative loss cap ПЕРЕД новой ногой:
                                             # порог = ref*max_position_loss_pct/100
                                             # (единственный лимит из дашборда).
-                                            # Глубина уже проверена chain_max_steps выше.
+                                            # Глубины цепочки нет (chain_max_steps = 0).
                                             rev = None
                                             if not await _backstop_chain_cum_cap(
                                                 cfg, order_mgr, tracker, log, cycle_net
@@ -4026,7 +4030,7 @@ async def _run_live_or_paper(
                                                     tracker._save_state()
                                                     log.info(
                                                         f"[REVERSE] backstop → next leg opened | "
-                                                        f"step={chain_step + 1}/{chain_max} "
+                                                        f"step={chain_step + 1} "
                                                         f"{new_dir} entry={rev_entry:.6f} "
                                                         f"qty={rev_qty:.6f} tp={rev_tp:.6f}"
                                                     )
@@ -4051,7 +4055,7 @@ async def _run_live_or_paper(
                                     else:
                                         log.warning(
                                             f"[REVERSE] backstop → chain limit reached "
-                                            f"(step={chain_step}/{chain_max})"
+                                            f"(step={chain_step})"
                                         )
                                 # Fallback: биржа флэт, но строка trades могла
                                 # остаться открытой (apply_hit_async не закрыл её).

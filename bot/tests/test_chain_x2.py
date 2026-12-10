@@ -9,7 +9,7 @@
   накопленный убыток; прибыль на TP = addon x нотионал позиции;
 * TP первой ноги = издержки + addon, SL = sl_pct, tp1_close_pct=100;
 * 5-ног цепочку (позиции 10, 20, 40, 80, 160 USD) и положительный PnL на TP;
-* остановку на глубине 5 (chain_max_depth=5 → максимум 4 шага);
+* отсутствие лимита глубины (цепочка не останавливается по числу ног);
 * что остальные символы (chain_mode=off) не затронуты.
 """
 import asyncio
@@ -37,11 +37,9 @@ def make_cfg(**kw):
         symbol="TESTUSDT",
         mode="live",
         chain_mode="fee_addon_x2",
-        chain_max_depth=5,
         chain_addon_per_10usd=0.02,
         taker_fee_pct=0.05,
         maker_fee_pct=0.02,
-        reverse_chain_max=10,
         sl_pct=0.5,
     )
     base.update(kw)
@@ -63,14 +61,15 @@ def make_om(cfg):
 def test_chain_mode_default_off():
     cfg = make_cfg(chain_mode="off")
     assert chain_mode_x2(cfg) is False
-    assert chain_max_steps(cfg) == 10  # reverse_chain_max как раньше
+    assert chain_max_steps(cfg) == 0  # лимита глубины нет и для off
 
 
-def test_chain_max_depth_to_steps():
-    cfg = make_cfg(chain_max_depth=5)
-    assert chain_mode_x2(cfg) is True
-    assert chain_max_steps(cfg) == 4  # 5 ног = 4 шага reverse
-    assert chain_max_steps(make_cfg(chain_max_depth=0)) == 0
+def test_no_depth_limit():
+    assert chain_mode_x2(make_cfg()) is True
+    assert chain_max_steps(make_cfg()) == 0
+    # Даже если в старом конфиге остались chain_max_depth/reverse_chain_max —
+    # они игнорируются: глубина цепочки не ограничена.
+    assert chain_max_steps(make_cfg(chain_max_depth=5, reverse_chain_max=10)) == 0
 
 
 # --------------------------------------------------------------------------
@@ -242,20 +241,28 @@ def test_five_leg_chain_doubles_position_and_positive_tp():
 
 
 # --------------------------------------------------------------------------
-# 4. Остановка на глубине 5 (chain_max_depth=5)
+# 4. Лимита глубины НЕТ: любой шаг уходит в открытие новой ноги
 # --------------------------------------------------------------------------
-def test_depth_limit_stops_at_five_legs():
-    cfg = make_cfg(chain_max_depth=5)
+def test_no_depth_limit_any_step_opens_next_leg(monkeypatch):
+    # Старые ключи в конфиге (chain_max_depth / reverse_chain_max) игнорируются.
+    cfg = make_cfg(chain_max_depth=5, reverse_chain_max=10)
     om = make_om(cfg)
-    # step=3 → открывается 4-я reverse-нога (глубина 5) — guard пропускает.
-    # step=4 → это уже 6-я нога, guard обязан вернуть None до сети.
+    calls = {}
+
+    async def fake_chain(*args, **kwargs):
+        calls.update(kwargs)
+        return "OPENED"
+
+    monkeypatch.setattr(om, "_open_reverse_position_chain", fake_chain)
+
+    # step=999 — даже глубокий шаг НЕ отсекается guard'ом, уходит в открытие ноги.
     res = run(om.open_reverse_position(
         original_direction="LONG", original_entry=1.0, original_qty=10.0,
         sl_price=1.005, mode="live", net_position=10.0, net_realized=0.0,
-        step=4,
+        step=999,
     ))
-    assert res is None
-    assert om.last_reverse_skip_reason is None
+    assert res == "OPENED"
+    assert calls["step"] == 999
 
 
 # --------------------------------------------------------------------------
@@ -322,26 +329,23 @@ def test_global_pct_still_works_without_usd_cap():
 
 
 # --------------------------------------------------------------------------
-# backstop -> next leg: chain_max_steps (глубина 5)
+# backstop -> next leg: лимита глубины нет (chain_max_steps всегда 0)
 # --------------------------------------------------------------------------
-def test_backstop_chain_respects_chain_max_steps():
-    # chain_max_steps для fee_addon_x2 = chain_max_depth - 1 = 4 (шаги 0..4, 5 ног).
-    cfg = make_cfg(chain_max_depth=5, reverse_chain_max=99)
-    assert chain_max_steps(cfg) == 4
-    # в backstop `if chain_max <= 0 or chain_step < chain_max`:
-    #   step=3 → 3<4 открываем 4-ю reverse-ногу; step=4 → 4<4 False, 6-я нога нет.
+def test_backstop_chain_has_no_depth_limit():
+    # Даже при старых ключах в конфиге chain_max_steps возвращает 0 (без лимита).
+    cfg = make_cfg(chain_max_depth=5, reverse_chain_max=10)
+    assert chain_max_steps(cfg) == 0
+    # в main `if chain_max <= 0 or chain_step < chain_max` при 0 → всегда True:
+    # следующая нога открывается на любом шаге, в т.ч. очень глубоком.
     chain_max = chain_max_steps(cfg)
-    assert (chain_max <= 0 or 3 < chain_max) is True
-    assert (chain_max <= 0 or 4 < chain_max) is False
-    # reverse_chain_max игнорируется в x2
-    assert chain_max_steps(make_cfg(chain_max_depth=5, reverse_chain_max=10)) == 4
+    for step in (0, 3, 4, 5, 10, 999):
+        assert (chain_max <= 0 or step < chain_max) is True
 
 
 def test_backstop_chain_cum_cap_uses_global_pct(monkeypatch):
     import main as bot_main
 
-    cfg = make_cfg(chain_mode="fee_addon_x2", chain_max_depth=5,
-                   reverse_chain_max=99)
+    cfg = make_cfg(chain_mode="fee_addon_x2")
     om = make_om(cfg)
     tracker = SimpleNamespace(position=SimpleNamespace(is_reverse=True,
                                                        reverse_chain_step=1))

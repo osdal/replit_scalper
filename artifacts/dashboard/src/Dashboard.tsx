@@ -52,7 +52,6 @@ interface Bot {
   llm_status?: LLMStatus | null;
   stop_reason?: string | null;
   stop_requested?: boolean;
-  reverse_chain_max?: number;
   max_position_notional_usd?: number;
   max_position_pct_equity?: number;
   position_size_usd?: number;
@@ -289,7 +288,6 @@ function BotCard({ bot, onToggle, onKill, onSaveConfig, isToggling, onDelete, tr
       risk_pct: String(bot.risk_pct ?? ""),
       sl_pct: String(bot.sl_pct ?? ""),
       tp1_pct: String(bot.tp1_pct ?? ""),
-      reverse_chain_max: String(bot.reverse_chain_max ?? 10),
       position_size_usd: String(bot.position_size_usd ?? 0),
       trade_mode: String(bot.trade_mode ?? "manual"),
       chain_mode: String(bot.chain_mode ?? "off"),
@@ -530,7 +528,6 @@ function BotCard({ bot, onToggle, onKill, onSaveConfig, isToggling, onDelete, tr
                 ["risk_pct", "Риск %"],
                 ["sl_pct", "SL %"],
                 ["tp1_pct", "TP1 %"],
-                ["reverse_chain_max", "Лимит реверсов (0=∞)"],
                 ["position_size_usd", "Маржа $ (0=дефолт)"],
               ] as [string, string][]).map(([key, label]) => (
                 <label key={key} className="flex flex-col gap-0.5">

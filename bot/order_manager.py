@@ -19,7 +19,6 @@ from binance.enums import (
 
 from config import (
     Config,
-    chain_max_steps,
     chain_mode_x2,
     reload_config_if_changed,
     reverse_w_pct_for_step,
@@ -1324,8 +1323,10 @@ class OrderManager:
         позиция, U_eff — её unrealized на триггере; step=None (cap цепочки не
         применяется). unrealized — unRealizedProfit с биржи, position_entry —
         entryPrice книги (для консистентного U_eff = N*(P-A)).
-        При step >= cfg.reverse_chain_max новый шаг не открывается (возврат None —
-        вызывающий принудительно закрывает позицию). Если данные книги недоступны
+        При step=None (первый reverse) cap не применяется. Глубины цепочки нет
+        (лимит шагов убран): новая нога открывается, пока её позволяет сайзинг и
+        cumulative loss cap (max_position_loss_pct), иначе — возврат None, и
+        вызывающий принудительно закрывает позицию. Если данные книги недоступны
         (net_position/net_realized не переданы) — legacy per-leg формула
         (обратная совместимость, в лог пишется path=legacy).
 
@@ -1369,17 +1370,6 @@ class OrderManager:
         # шагов цепочки, когда доступны данные книги цикла. Для 1-го reverse
         # step не задан → cap цепочки не применяется (step=0 в chain-методе).
         if net_position is not None and net_realized is not None:
-            if step is not None:
-                try:
-                    max_steps = chain_max_steps(self.cfg)
-                except (TypeError, ValueError):
-                    max_steps = 0
-                # max_steps <= 0 = без лимита шагов (добавляем ногу сколько нужно).
-                if max_steps > 0 and step >= max_steps:
-                    self.log.warning(
-                        f"[REVERSE] chain limit reached (step={step}) — no new leg"
-                    )
-                    return None
             return await self._open_reverse_position_chain(
                 original_direction=original_direction,
                 original_entry=original_entry,

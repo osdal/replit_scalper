@@ -34,7 +34,7 @@ CFG = SimpleNamespace(
     atr_tp2_multiplier=0.0, reverse_breakeven_pct=0.5, reverse_fee_buffer_pct=0.0,
     reverse_profit_pct=0.1, taker_fee_pct=0.05, maker_fee_pct=0.02,
     chain_addon_per_10usd=0.02,
-    chain_mode="off", chain_max_depth=5, mode="live",
+    chain_mode="off", mode="live",
 )
 
 REQ = dict(symbol="TESTUSDT", timeframe="15m", leverage=10, risk_pct=1.0, sl_pct=0.5,
@@ -43,7 +43,7 @@ REQ = dict(symbol="TESTUSDT", timeframe="15m", leverage=10, risk_pct=1.0, sl_pct
            backtest_start="2026-01-01", backtest_end="2026-02-01", paper_balance=1000.0,
            log_file="/tmp/x.log")
 
-CHAIN_KEYS = {"chain_mode", "chain_max_depth", "chain_addon_per_10usd"}
+CHAIN_KEYS = {"chain_mode", "chain_addon_per_10usd"}
 
 
 def _df(close, atr):
@@ -172,4 +172,4 @@ def test_config_chain_off_identical_to_main():
     # tp1_close_pct НЕ принудительно 100 при off
     assert c_off["tp1_close_pct"] == 50.0
     assert chain_mode_x2(Config(**{**REQ, "chain_mode": "off"})) is False
-    assert chain_max_steps(Config(**{**REQ, "chain_mode": "off"})) == c_off["reverse_chain_max"]
+    assert chain_max_steps(Config(**{**REQ, "chain_mode": "off"})) == 0
