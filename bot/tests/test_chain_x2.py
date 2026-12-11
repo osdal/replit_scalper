@@ -3,12 +3,14 @@
 Запуск: cd bot && python -m pytest tests/test_chain_x2.py -q
 
 Проверяем:
-* размеры ПОЗИЦИЙ: |S_total_{k+1}| = 2 x |S_total_k| без конфиг-капа
-  (max_position_notional_usd в x2 не применяется); ордер q = S_total_{k+1} - N;
+* x2-формула включается ТОЛЬКО с 5-й ноги (step >= 4); ноги 1–4 — обычная
+  unified-логика TP/SL/комиссий, как в chain_mode=off;
+* размеры ПОЗИЦИЙ на x2-ногах: |S_total_{k+1}| = 2 x |S_total_k| без конфиг-капа;
+  ордер q = S_total_{k+1} - N;
 * TP: комиссии (taker вход + maker TP) + addon на нотионал ПОЗИЦИИ +
   накопленный убыток; прибыль на TP = addon x нотионал позиции;
-* TP первой ноги = издержки + addon, SL = sl_pct, tp1_close_pct=100;
-* 5-ног цепочку (позиции 10, 20, 40, 80, 160 USD) и положительный PnL на TP;
+* отсутствие форсированного tp1_close_pct=100 для x2;
+* авто-сброс chain_mode в off при закрытии цикла (YAML + cfg);
 * отсутствие лимита глубины (цепочка не останавливается по числу ног);
 * что остальные символы (chain_mode=off) не затронуты.
 """
@@ -21,7 +23,7 @@ from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import chain_max_steps, chain_mode_x2  # noqa: E402
+from config import chain_max_steps, chain_mode_x2, chain_step_is_x2  # noqa: E402
 from cum_loss_cap import CumLossCap  # noqa: E402
 from order_manager import OrderManager  # noqa: E402
 
@@ -73,9 +75,22 @@ def test_no_depth_limit():
 
 
 # --------------------------------------------------------------------------
-# 1b. SL ПЕРВОЙ ноги фиксирован sl_pct (а не ATR), TP не меняется
+# 1b. x2 включается только с 5-й ноги; первые ноги — обычная логика
 # --------------------------------------------------------------------------
-def test_first_leg_sl_fixed_to_sl_pct():
+def test_x2_threshold_starts_from_fifth_leg():
+    cfg = make_cfg()
+    # step — шаг, который main передаёт в order_manager: 0 для первого reverse
+    # (2-я нога), затем 2 (3-я), 3 (4-я), 4 (5-я). Порог 4 = 5-я нога и далее.
+    assert chain_step_is_x2(cfg, 0) is False
+    assert chain_step_is_x2(cfg, 1) is False
+    assert chain_step_is_x2(cfg, 2) is False
+    assert chain_step_is_x2(cfg, 3) is False
+    assert chain_step_is_x2(cfg, 4) is True   # 5-я нога
+    assert chain_step_is_x2(cfg, 5) is True   # 6-я нога
+    assert chain_step_is_x2(make_cfg(chain_mode="off"), 4) is False
+
+
+def test_first_leg_uses_normal_sl_tp_even_in_x2():
     import pandas as pd
     from strategy import _make_signal
 
@@ -93,25 +108,18 @@ def test_first_leg_sl_fixed_to_sl_pct():
         taker_fee_pct=0.05, maker_fee_pct=0.02, chain_addon_per_10usd=0.02,
     )
 
-    x2 = _make_signal(df, SimpleNamespace(chain_mode="fee_addon_x2", **common),
-                      "LONG", "macd_hist_trend_long")
-    assert x2.sl_price == pytest.approx(100.0 * (1 - 0.5 / 100))
-    # TP первой ноги = taker 0.05% + maker 0.02% + addon 0.02*10 = 0.27%.
-    assert x2.tp1_price == pytest.approx(100.0 * (1 + 0.27 / 100))
-    assert x2.tp2_price == pytest.approx(x2.tp1_price)
-
-    x2s = _make_signal(df, SimpleNamespace(chain_mode="fee_addon_x2", **common),
-                       "SHORT", "macd_hist_trend_long")
-    assert x2s.sl_price == pytest.approx(100.0 * (1 + 0.5 / 100))
-    assert x2s.tp1_price == pytest.approx(100.0 * (1 - 0.27 / 100))
-
     off = _make_signal(df, SimpleNamespace(chain_mode="off", **common),
                        "LONG", "macd_hist_trend_long")
-    # Без x2 — прежний ATR-SL: 1.5 * (5/100) = 7.5%.
-    assert off.sl_price == pytest.approx(100.0 * (1 - 7.5 / 100))
+    x2 = _make_signal(df, SimpleNamespace(chain_mode="fee_addon_x2", **common),
+                      "LONG", "macd_hist_trend_long")
+    # Первая нога — обычная: ATR-SL (1.5 * 5% = 7.5%) и обычный TP, не 0.27%.
+    assert x2.sl_price == pytest.approx(off.sl_price)
+    assert x2.tp1_price == pytest.approx(off.tp1_price)
+    assert x2.sl_price == pytest.approx(100.0 * (1 - 7.5 / 100))
+    assert x2.tp1_price != pytest.approx(100.0 * (1 + 0.27 / 100))
 
 
-def test_config_x2_forces_full_tp1_close(tmp_path):
+def test_config_x2_does_not_force_full_tp1_close(tmp_path):
     from config import load_config
 
     def write(chain_mode, close_pct):
@@ -140,8 +148,46 @@ def test_config_x2_forces_full_tp1_close(tmp_path):
         )
         return load_config(str(p))
 
-    assert write("fee_addon_x2", 50).tp1_close_pct == 100.0
+    # x2 больше не затирает пользовательский частичный TP первой ноги.
+    assert write("fee_addon_x2", 50).tp1_close_pct == 50.0
     assert write("off", 50).tp1_close_pct == 50.0
+
+
+def test_reset_chain_mode_after_cycle_writes_yaml(tmp_path):
+    import yaml as _yaml
+    from config import load_config, reset_chain_mode_after_cycle
+
+    p = tmp_path / "config_test.yaml"
+    p.write_text(
+        "symbol: TESTUSDT\n"
+        "timeframe: 15m\n"
+        "leverage: 10\n"
+        "risk_pct: 1\n"
+        "sl_pct: 0.5\n"
+        "tp1_pct: 1\n"
+        "tp1_close_pct: 100\n"
+        "tp2_pct: 1\n"
+        "ema_fast: 12\n"
+        "ema_slow: 26\n"
+        "volume_ma_period: 20\n"
+        "volume_multiplier: 1.0\n"
+        "mode: live\n"
+        "auto_mode: false\n"
+        "backtest_start: '2026-01-01'\n"
+        "backtest_end: '2026-02-01'\n"
+        "paper_balance: 1000\n"
+        "log_file: /tmp/test.log\n"
+        "chain_mode: off\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(str(p))
+    cfg.chain_mode = "fee_addon_x2"
+
+    assert reset_chain_mode_after_cycle(cfg, str(p)) is True
+    assert cfg.chain_mode == "off"
+    assert (_yaml.safe_load(p.read_text(encoding="utf-8")) or {}).get("chain_mode") == "off"
+    # Повторный вызов уже ничего не делает (режим off).
+    assert reset_chain_mode_after_cycle(cfg, str(p)) is False
 
 
 

@@ -20,9 +20,9 @@ from dotenv import load_dotenv
 
 from config import (
     chain_max_steps,
-    chain_mode_x2,
     load_config,
     reload_config_if_changed,
+    reset_chain_mode_after_cycle,
 )
 from logger import get_logger, get_events_logger
 from market_data import (
@@ -5418,8 +5418,35 @@ async def _run_live_or_paper(
 
     last_tick_hb_ts = 0.0
 
+    # ------------------------------------------------------------------ #
+    #  Авто-сброс x2 после закрытия цикла.
+    #  chain_mode="fee_addon_x2" — разовый режим: как только цикл полностью
+    #  закрылся и бот стал флэт, возвращаем chain_mode=off (cfg + YAML + БД).
+    #  Срабатывает при ЛЮБОМ закрытии (TP, cum-loss cap, принудительное), в том
+    #  числе если до 5-й ноги дело не дошло.
+    # ------------------------------------------------------------------ #
+    _last_has_position = tracker.has_open_position()
+
+    async def _reset_x2_after_cycle_flat() -> None:
+        try:
+            changed = reset_chain_mode_after_cycle(cfg, config_path)
+        except Exception as e:
+            log.warning(f"[CHAIN_X2] reset after flat failed: {e}")
+            return
+        if not changed:
+            return
+        log.info(
+            f"[CHAIN_X2] cycle closed flat — chain_mode reset to off "
+            f"| symbol={cfg.symbol}"
+        )
+        if reporter is not None:
+            try:
+                await reporter.report_chain_mode("off")
+            except Exception as e:
+                log.debug(f"[CHAIN_X2] DB chain_mode patch failed: {e}")
+
     async def tick_sl_tp_check():
-        nonlocal last_tick_hb_ts
+        nonlocal last_tick_hb_ts, _last_has_position
         while not shutdown_event.is_set():
             try:
                 # Просыпаемся на каждое обновление цены (price_event) либо минимум
@@ -5434,12 +5461,16 @@ async def _run_live_or_paper(
                 if shutdown_event.is_set():
                     break
                 if not tracker.has_open_position():
+                    if _last_has_position:
+                        _last_has_position = False
+                        await _reset_x2_after_cycle_flat()
                     # Позиция закрылась между тиками - цепочка закончилась
                     _clear_deferred_reverse_sl(cfg.symbol)
                     if _CUM_CAP.is_in_chain(cfg.symbol):
                         _CUM_CAP.mark_chain_ended(cfg.symbol)
                         _CUM_CAP.reset(cfg.symbol)
                     continue
+                _last_has_position = True
                 # FIX A: виртуальный TP/SL считается по последней торговой цене,
                 # mark — только fallback (см. _latest_trigger_price).
                 current_price, _price_src = await _latest_trigger_price()
@@ -5676,13 +5707,10 @@ async def _run_live_or_paper(
 def _apply_preset_atr_sl_tp(cfg, signal) -> bool:
     """Per-preset/ATR переопределение SL/TP перед open_position.
 
-    Возвращает True, если уровни пересчитаны. Не применяется при
-    chain_mode_x2(cfg) (fee_addon_x2): там SL/TP уже выставлены в strategy.py
-    (sl_pct + fee_addon TP = taker + maker + addon = 0.27%), и ATR-пересчёт
-    их затирает. См. strategy.py:287-298 и main.py (бывш. 4430-4458).
+    Возвращает True, если уровни пересчитаны. Для chain_mode="fee_addon_x2"
+    переопределение тоже применяется: x2-формула включается только с 5-й ноги,
+    а первые ноги (включая обычный вход) торгуют по обычной логике TP/SL.
     """
-    if chain_mode_x2(cfg):
-        return False
     preset_cfg = get_preset_config(signal.preset)
     if not preset_cfg.get("tp"):
         return False

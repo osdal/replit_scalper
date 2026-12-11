@@ -19,7 +19,7 @@ from binance.enums import (
 
 from config import (
     Config,
-    chain_mode_x2,
+    chain_step_is_x2,
     reload_config_if_changed,
     reverse_w_pct_for_step,
 )
@@ -1049,7 +1049,7 @@ class OrderManager:
         tp1_price: float,
         tp2_price: float,
     ) -> None:
-        tp1_close_pct = 100.0 if chain_mode_x2(self.cfg) else self.cfg.tp1_close_pct
+        tp1_close_pct = self.cfg.tp1_close_pct
         tp1_qty = await self._adjust_qty(total_qty * tp1_close_pct / 100, mode="live")
         tp2_qty = await self._adjust_qty(total_qty - tp1_qty, mode="live")
         self.log.info(f"[ORDER] Placing all orders | sl_qty={total_qty} tp1_qty={tp1_qty} tp2_qty={tp2_qty}")
@@ -1707,9 +1707,10 @@ class OrderManager:
             U_eff = U
         # Ступенчатая цель по шагу цепочки (вариант B): 0.5, 0.5, 1, 2, 4, 8 % …
         w_step = reverse_w_pct_for_step(self.cfg, step)
-        # fee_addon_x2: удваивается ПОЗИЦИЯ, поэтому достаточно текущего нетто N
-        # (|S_total_k| = |N|); отдельная память о размере прошлой ноги не нужна.
-        is_x2 = chain_mode_x2(self.cfg)
+        # fee_addon_x2: удвоение включается ТОЛЬКО с 5-й ноги (step >= 4).
+        # Ноги 1–4 (включая первый reverse step=0) сайзятся обычной unified-
+        # формулой, как в chain_mode=off; TP/SL/комиссии у них тоже обычные.
+        is_x2 = chain_step_is_x2(self.cfg, step)
         # Единый fee/profit-aware сайзинг: используется и для 1-го reverse, и для
         # шагов цепочки. None → сайзинг невозможен (denominator/|S_total| <= 0).
         if is_x2:
@@ -2350,7 +2351,10 @@ class OrderManager:
             )
             return None
 
-        tp1_close_pct = 100.0 if (is_recovery or chain_mode_x2(self.cfg)) else self.cfg.tp1_close_pct
+        # tp1_close_pct — обычная логика конфига. x2 больше не форсирует 100%
+        # на первой ноге: формула включается только с 5-й ноги, а частичные TP
+        # на ногах 1–4 разрешены (как в chain_mode=off).
+        tp1_close_pct = 100.0 if is_recovery else self.cfg.tp1_close_pct
 
         if mode == "live":
             await self._set_leverage()

@@ -33,6 +33,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { reloadConfigsFromYaml, autoRestartBots, reconcileBotRunningStates, restartDesiredBots, tryFindAllBotPids } from "./routes/bots";
 import { recoverStaleChains } from "./routes/recovery";
+import { autoModeTick } from "./lib/autoMode";
 import { startGridEngine } from "./grid-engine";
 import { configPath, assertEnvMatchesExchange, BOT_DIR, lockPrefix } from "./botPaths";
 import { checkDailyLossLimit, checkDayRollover } from "./routes/live";
@@ -113,6 +114,14 @@ try {
 try {
   await db.run(sql`ALTER TABLE trades ADD COLUMN cycle_close_reason TEXT`);
   logger.info("Added column trades.cycle_close_reason");
+} catch {
+  /* колонка уже есть */
+}
+// Кто остановил бота: manual | auto_rating. Нужна авто-режиму, чтобы ручная
+// остановка имела приоритет и не отменялась автоматическим запуском.
+try {
+  await db.run(sql`ALTER TABLE bots ADD COLUMN stop_source TEXT`);
+  logger.info("Added column bots.stop_source");
 } catch {
   /* колонка уже есть */
 }
@@ -218,6 +227,10 @@ resetStaleRunningBots()
       // Периодический авто-рестарт ботов, которых оператор держал запущенными
       // (desiredRunning) и чей процесс умер — лечит падения по сети/самостопу.
       setInterval(() => { void restartDesiredBots(); }, 30_000);
+      // Глобальный авто-режим (Ручной/Авто): раз в минуту сверяет рейтинги 4h
+      // с флотом. В ручном режиме тик сразу выходит, ничего не делает.
+      setInterval(() => { void autoModeTick(); }, 60_000);
+      void autoModeTick();
     });
   });
 

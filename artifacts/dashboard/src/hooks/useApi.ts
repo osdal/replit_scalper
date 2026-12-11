@@ -44,6 +44,29 @@ export async function fetchBots() {
   return apiFetch(`${API}/bots`);
 }
 
+// Глобальный режим флота: "manual" | "auto". Локальный для каждого API
+// (LIVE и TESTNET — разные контейнеры и разные файлы состояния).
+export interface AutoModeState {
+  mode: "manual" | "auto";
+  updated_at: string;
+  last_tick_at?: string | null;
+  last_action?: string | null;
+  env?: string;
+}
+
+export async function fetchAutoMode(): Promise<AutoModeState> {
+  return apiFetch(`${API}/mode`);
+}
+
+export async function setAutoMode(mode: "manual" | "auto"): Promise<AutoModeState> {
+  return apiFetch(`${API}/mode`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mode }),
+    timeoutMs: ACTION_TIMEOUT_MS,
+  });
+}
+
 /**
  * Рекомендательные рыночные индикаторы (ATR14%, EMA20) по klines Binance.
  * Считаются на API-сервере и кэшируются; торговую логику не меняют.

@@ -84,6 +84,7 @@ await db.run(sql`CREATE TABLE IF NOT EXISTS bots (
   armed INTEGER NOT NULL DEFAULT 1,
   stop_reason TEXT,
   stop_requested INTEGER NOT NULL DEFAULT 0,
+  stop_source TEXT,
   relay_only INTEGER NOT NULL DEFAULT 0,
   chain_mode TEXT NOT NULL DEFAULT 'off'
 )`);
@@ -188,6 +189,7 @@ const botExtraCols: Array<[string, string]> = [
   ["armed", "INTEGER NOT NULL DEFAULT 1"],
   ["stop_reason", "TEXT"],
   ["stop_requested", "INTEGER NOT NULL DEFAULT 0"],
+  ["stop_source", "TEXT"],
   ["relay_only", "INTEGER NOT NULL DEFAULT 0"],
   ["reverse_chain_max", "INTEGER NOT NULL DEFAULT 10"],
   ["max_position_notional_usd", "REAL NOT NULL DEFAULT 0"],

@@ -148,10 +148,9 @@ class Config:
             raise ValueError("htf_ema_fast must be less than htf_ema_slow")
         if self.enabled_presets is None:
             self.enabled_presets = ["ema_cross_long", "ema_cross_short"]
-        # fee_addon_x2: TP первой ноги всегда закрывает 100% позиции — частичный
-        # TP ломает расчёт удвоения/цели следующей ноги.
-        if str(getattr(self, "chain_mode", "off") or "off").strip().lower() == "fee_addon_x2":
-            self.tp1_close_pct = 100.0
+        # chain_mode="fee_addon_x2" больше НЕ форсирует tp1_close_pct=100:
+        # x2-формула включается только с 5-й ноги (см. chain_step_is_x2), а ноги
+        # 1–4 работают по обычной логике частичных TP.
 
 
 def load_config(path: str = "config.yaml") -> Config:
@@ -162,9 +161,13 @@ def load_config(path: str = "config.yaml") -> Config:
     return Config(**filtered)
 
 
-def update_yaml_config(symbol: str, params: dict, bot_dir: str = ".") -> None:
-    """Обновляет параметры в YAML-файле конфига бота."""
-    config_path = f"{bot_dir}/config_{symbol.replace('USDT', '').lower()}.yaml"
+def update_yaml_config_path(config_path: str, params: dict) -> None:
+    """Обновляет параметры в конкретном YAML-файле конфига.
+
+    В отличие от update_yaml_config(symbol, bot_dir), работает с любым путём —
+    включая per-client конфиги (bot/configs/live/clients/2/c2_xxx.yaml), которые
+    бот получает аргументом командной строки.
+    """
     with open(config_path, encoding="utf-8") as f:
         data = yaml.safe_load(f) or {}
     valid_fields = {f.name for f in dataclasses.fields(Config)}
@@ -173,6 +176,12 @@ def update_yaml_config(symbol: str, params: dict, bot_dir: str = ".") -> None:
             data[key] = value
     with open(config_path, "w", encoding="utf-8") as f:
         yaml.dump(data, f, default_flow_style=False, allow_unicode=True)
+
+
+def update_yaml_config(symbol: str, params: dict, bot_dir: str = ".") -> None:
+    """Обновляет параметры в YAML-файле конфига бота."""
+    config_path = f"{bot_dir}/config_{symbol.replace('USDT', '').lower()}.yaml"
+    update_yaml_config_path(config_path, params)
 
 
 # --------------------------------------------------------------------------- #
@@ -312,6 +321,44 @@ def _reverse_step_doubling() -> bool:
 def chain_mode_x2(cfg: "Config") -> bool:
     """True, если для символа включён экспериментальный chain_mode="fee_addon_x2"."""
     return str(getattr(cfg, "chain_mode", "off") or "off").strip().lower() == "fee_addon_x2"
+
+
+# Номер ноги, с которой включается x2-формула. Нумерация ног: 1-я — обычный
+# вход, 2-я — первый reverse (reverse_chain_step=1), … 5-я — reverse_chain_step=4.
+# Значит, в order_manager step — это reverse_chain_step НОВОЙ ноги, и порог 4
+# соответствует именно 5-й ноге. Ноги 1–4 идут по обычной логике TP/SL/сайзинга.
+X2_MIN_STEP = 4
+
+
+def chain_step_is_x2(cfg: "Config", step: Optional[int]) -> bool:
+    """Включена ли x2-формула для данной reverse-ноги (только с 5-й ноги)."""
+    try:
+        n = int(step or 0)
+    except (TypeError, ValueError):
+        n = 0
+    return chain_mode_x2(cfg) and n >= X2_MIN_STEP
+
+
+def reset_chain_mode_after_cycle(cfg: "Config", config_path: str) -> bool:
+    """Сбрасывает chain_mode в off после полного закрытия цикла.
+
+    Вызывается ботом, когда позиция стала флэт (любое закрытие цикла: TP,
+    cum-loss cap, принудительное закрытие). Если x2 был включён — возвращаем
+    обычный режим и пишем это в YAML, чтобы после рестарта x2 не включился снова.
+    Возвращает True, если сброс реально произошёл.
+    """
+    if not chain_mode_x2(cfg):
+        return False
+    try:
+        cfg.chain_mode = "off"
+    except Exception:
+        pass
+    if config_path:
+        try:
+            update_yaml_config_path(config_path, {"chain_mode": "off"})
+        except Exception:
+            pass
+    return True
 
 
 def chain_max_steps(cfg: "Config") -> int:

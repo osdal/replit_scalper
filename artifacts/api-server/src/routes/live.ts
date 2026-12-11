@@ -55,6 +55,11 @@ let tripState = loadTripState();
 // Флаг активен только в «свой» день: на смене дня лимит снова доступен.
 let dailyLossTripped = tripState.tripped && tripState.day === dayKey();
 
+/** Дневной kill-switch взведён? Авто-режим не поднимает ботов до смены дня. */
+export function isDailyLossTripped(): boolean {
+  return BOT_ENV === "live" && dailyLossTripped;
+}
+
 /**
  * Дневной стоп (kill-switch).
  *

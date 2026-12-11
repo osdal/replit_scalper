@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { db, botsTable, clientsTable } from "@workspace/db";
-import { and, eq, getTableColumns } from "drizzle-orm";
+import { and, eq, getTableColumns, inArray } from "drizzle-orm";
 import { spawn, exec, execFile, execSync, type ChildProcess } from "child_process";
 import { promisify } from "util";
 import path from "path";
@@ -566,11 +566,53 @@ export async function startBotProcess(symbol: string): Promise<StartBotResult> {
   });
 
   await db.update(botsTable)
-    .set({ is_running: true, stop_reason: null, stop_requested: false, updated_at: new Date().toISOString() })
+    .set({ is_running: true, stop_reason: null, stop_requested: false, stop_source: null, updated_at: new Date().toISOString() })
     .where(eq(botsTable.symbol, symbol));
   desiredRunning.add(symbol);
 
   return { ok: true, message: `Bot ${symbol} started`, pid: proc.pid };
+}
+
+/**
+ * Мягкая остановка (Stop): бот доводит позицию и выходит сам.
+ *
+ * source различает, кто инициировал остановку:
+ *  - "manual" — оператор; авто-режим больше НИКОГДА не поднимает этого бота;
+ *  - "auto_rating" — авто-режим (рейтинг <95/пропал); бот снова стартует, когда
+ *    рейтинг вернётся в 95–100.
+ */
+export async function requestSoftStop(
+  symbol: string,
+  source: "manual" | "auto_rating" = "manual",
+): Promise<{ ok: boolean; message: string; pid: number | null }> {
+  const upper = String(symbol ?? "").trim().toUpperCase();
+  const [bot] = await db.select().from(botsTable).where(eq(botsTable.symbol, upper));
+  if (!bot) return { ok: false, message: "Bot not found", pid: null };
+
+  const proc = botProcesses.get(upper);
+  const pid = proc && !proc.killed ? proc.pid : await findBotPid(upper, bot.bot_key);
+  desiredRunning.delete(upper);
+  if (!pid) {
+    await db.update(botsTable)
+      .set({
+        is_running: false,
+        stop_requested: false,
+        position: null,
+        stop_source: source,
+        updated_at: new Date().toISOString(),
+      })
+      .where(eq(botsTable.symbol, upper));
+    return { ok: false, message: "Bot not running", pid: null };
+  }
+
+  await db.update(botsTable)
+    .set({ stop_requested: true, stop_source: source, updated_at: new Date().toISOString() })
+    .where(eq(botsTable.symbol, upper));
+  return {
+    ok: true,
+    message: `Graceful stop requested for ${upper} — бот доведёт позицию и выйдет`,
+    pid: pid ?? null,
+  };
 }
 
 router.post("/:symbol/start", async (req, res) => {
@@ -730,7 +772,20 @@ export async function stopAllBotProcesses(): Promise<string[]> {
 }
 
 router.post("/stop-all", async (_req, res) => {  try {
+    // Снимок запущенных ДО остановки: после kill reconcile может ещё не успеть
+    // обновить is_running, а пометить ручную остановку нужно сразу.
+    const runningRows = await db.select({ symbol: botsTable.symbol })
+      .from(botsTable).where(eq(botsTable.is_running, true));
     const stoppedBots = await stopAllBotProcesses();
+    const symbols = [...new Set([
+      ...stoppedBots.map((s) => s.toUpperCase()),
+      ...runningRows.map((r) => String(r.symbol).toUpperCase()),
+    ])];
+    if (symbols.length > 0) {
+      await db.update(botsTable)
+        .set({ stop_source: "manual", updated_at: new Date().toISOString() })
+        .where(inArray(botsTable.symbol, symbols));
+    }
     res.json({ success: true, message: `Stopped ${stoppedBots.length} bots`, bots: stoppedBots });
   } catch (e) { res.status(500).json({ error: String(e) }); }
 });
@@ -740,26 +795,11 @@ router.post("/stop-all", async (_req, res) => {  try {
 router.post("/:symbol/stop", async (req, res) => {
   try {
     const symbol = req.params.symbol.toUpperCase();
-    const [bot] = await db.select().from(botsTable).where(eq(botsTable.symbol, symbol));
-    if (!bot) return res.status(404).json({ error: "Bot not found" });
-
-    const proc = botProcesses.get(symbol);
-    const pid = proc && !proc.killed ? proc.pid : await findBotPid(symbol, bot.bot_key);
-    desiredRunning.delete(symbol);
-    if (!pid) {
-      await db.update(botsTable)
-        .set({ is_running: false, stop_requested: false, position: null, updated_at: new Date().toISOString() })
-        .where(eq(botsTable.symbol, symbol));
-      return res.json({ success: false, message: "Bot not running" });
+    const result = await requestSoftStop(symbol, "manual");
+    if (result.message === "Bot not found") {
+      return res.status(404).json({ error: "Bot not found" });
     }
-
-    await db.update(botsTable)
-      .set({ stop_requested: true, updated_at: new Date().toISOString() })
-      .where(eq(botsTable.symbol, symbol));
-    res.json({
-      success: true,
-      message: `Graceful stop requested for ${symbol} — бот доведёт позицию и выйдет`,
-    });
+    res.json({ success: result.ok, message: result.message });
   } catch (e) { res.status(500).json({ error: String(e) }); }
 });
 
@@ -800,6 +840,9 @@ router.post("/:symbol/kill", async (req, res) => {
     }
 
     if (!proc && !pid) {
+      await db.update(botsTable)
+        .set({ is_running: false, stop_source: "manual", updated_at: new Date().toISOString() })
+        .where(eq(botsTable.symbol, symbol));
       return res.json({ success: false, message: "Bot not running" });
     }
 
@@ -812,7 +855,7 @@ router.post("/:symbol/kill", async (req, res) => {
 
     desiredRunning.delete(symbol);
     await db.update(botsTable)
-      .set({ is_running: false, position: null, stop_requested: false, updated_at: new Date().toISOString() })
+      .set({ is_running: false, position: null, stop_requested: false, stop_source: "manual", updated_at: new Date().toISOString() })
       .where(eq(botsTable.symbol, symbol));
 
     res.json({ success: true, message: `Bot ${symbol} killed` });

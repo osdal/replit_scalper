@@ -5,7 +5,7 @@ import RecommendationsTab from "./RecommendationsTab";
 import LivePanel from "./LivePanel";
 import OpsControl from "./OpsControl";
 import { fmtKyiv, fmtKyivTime } from "./lib/kyivTime";
-import { fetchBots, fetchTrades, fetchStats, fetchDrawdown, fetchOpenTradesCount, startBot, stopBot, killBot, deleteBot, syncBinance, runBacktest, clearTrades, refreshBots, stopAllBots, clearRecoveryChains, healthz, updateConfig, closeAllAndReset, internalMe, internalStatement, internalTopUp, registrationUsers, registrationStats, registrationSetStatus, registrationDeleteUser, registrationSettings, registrationSetGift, internalClientDetail, internalSetBalance, internalSaveKeys, internalDeleteKeys, fetchPositions, fetchIndicators, type PositionView, type ClientDetail, type RegisteredUser, type RegistrationStats, type MarketIndicator, scalePreview, scaleExecute, scaleReducePreview, scaleReduceExecute, type ScaleResult } from "./hooks/useApi";
+import { fetchBots, fetchTrades, fetchStats, fetchDrawdown, fetchOpenTradesCount, startBot, stopBot, killBot, deleteBot, syncBinance, runBacktest, clearTrades, refreshBots, stopAllBots, clearRecoveryChains, healthz, updateConfig, closeAllAndReset, internalMe, internalStatement, internalTopUp, registrationUsers, registrationStats, registrationSetStatus, registrationDeleteUser, registrationSettings, registrationSetGift, internalClientDetail, internalSetBalance, internalSaveKeys, internalDeleteKeys, fetchPositions, fetchIndicators, type PositionView, type ClientDetail, type RegisteredUser, type RegistrationStats, type MarketIndicator, scalePreview, scaleExecute, scaleReducePreview, scaleReduceExecute, type ScaleResult, fetchAutoMode, setAutoMode, type AutoModeState } from "./hooks/useApi";
 import { Card, CardContent, CardHeader, CardTitle } from "./components/ui/card";
 import { Badge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
@@ -19,7 +19,7 @@ import {
 import {
   Activity, TrendingUp, TrendingDown, DollarSign, BarChart2, AlertTriangle, Zap,
   Play, Square, RefreshCw, Settings, Link2, Download, History, Trash2, Wallet, Coins, Layers,
-  User, Users, ShieldCheck, Ban, CheckCircle2, KeyRound, Sparkles,
+  User, Users, ShieldCheck, Ban, CheckCircle2, KeyRound, Sparkles, Hand,
 } from "lucide-react";
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -1275,6 +1275,10 @@ export default function Dashboard() {
     .slice(0, 8);
   const lastReverse = reverseRecent[0] || null;
   const IS_LIVE = import.meta.env.VITE_THEME === "live";
+  // Глобальный режим флота (Ручной/Авто). Хранится на API-сервере своего env,
+  // поэтому у LIVE и TESTNET переключатели независимы.
+  const [fleetMode, setFleetMode] = useState<AutoModeState | null>(null);
+  const [fleetModeBusy, setFleetModeBusy] = useState(false);
   // Inline backtest state
   const [btSymbol, setBtSymbol] = useState("BTCUSDT");
   const [btStartDate, setBtStartDate] = useState("2024-01-01");
@@ -1311,6 +1315,43 @@ export default function Dashboard() {
       }
     }
   }, [btResult]);
+
+  // Режим флота: первичная загрузка + опрос (режим мог переключить другой вкладкой).
+  const loadFleetMode = useCallback(async () => {
+    try {
+      const st = await fetchAutoMode();
+      setFleetMode(st);
+    } catch {
+      // API недоступен — не затираем последнее известное состояние.
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadFleetMode();
+    const id = setInterval(() => { void loadFleetMode(); }, 30_000);
+    return () => clearInterval(id);
+  }, [loadFleetMode]);
+
+  const changeFleetMode = useCallback(async (mode: "manual" | "auto") => {
+    if (fleetModeBusy || fleetMode?.mode === mode) return;
+    setFleetModeBusy(true);
+    // Оптимистично подсвечиваем выбранный режим; ответ сервера — источник правды.
+    setFleetMode(prev => (prev ? { ...prev, mode } : { mode, updated_at: "" }));
+    try {
+      const st = await setAutoMode(mode);
+      setFleetMode(st);
+      setNotice(
+        mode === "auto"
+          ? "Авто-режим включён: боты с рейтингом 95–100 запускаются, ниже 95 — мягкая остановка."
+          : "Ручной режим включён: автоматика выключена, управляете только вы.",
+      );
+    } catch (e) {
+      setNotice(`Не удалось переключить режим: ${String(e)}`);
+      await loadFleetMode();
+    } finally {
+      setFleetModeBusy(false);
+    }
+  }, [fleetMode?.mode, fleetModeBusy, loadFleetMode]);
 
   const load = useCallback(async () => {
     try {
@@ -2183,6 +2224,78 @@ export default function Dashboard() {
     <div className={IS_LIVE
       ? "min-h-screen overflow-x-hidden bg-red-950 text-red-50 p-3 sm:p-4 md:p-6"
       : "min-h-screen overflow-x-hidden bg-zinc-950 text-white p-3 sm:p-4 md:p-6"}>
+      {/* Global fleet mode: Ручной / Авто (per-env: LIVE и TESTNET независимы) */}
+      <div className={`mb-5 overflow-hidden rounded-2xl border shadow-xl ${
+        IS_LIVE
+          ? "border-red-800/70 bg-gradient-to-br from-red-950 via-red-950/70 to-zinc-950"
+          : "border-zinc-700 bg-gradient-to-br from-zinc-900 via-zinc-900/80 to-zinc-950"
+      }`}>
+        <div className="flex flex-col gap-4 p-4 sm:p-5 lg:flex-row lg:items-center lg:justify-between">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.2em] text-zinc-400">
+              <ShieldCheck className="h-3.5 w-3.5" />
+              Режим флота
+              <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold tracking-wider ${
+                IS_LIVE ? "bg-red-600 text-white" : "bg-sky-600/80 text-white"
+              }`}>{IS_LIVE ? "LIVE" : "TESTNET"}</span>
+            </div>
+            <div className="mt-1 text-lg font-bold text-white sm:text-xl">
+              {fleetMode?.mode === "auto"
+                ? "Авто: рейтинг управляет флотом"
+                : "Ручной: всё под вашим контролем"}
+            </div>
+            <p className="mt-0.5 max-w-2xl text-xs text-zinc-400 sm:text-sm">
+              {fleetMode?.mode === "auto"
+                ? "Бот с рейтингом 95–100 запускается автоматически. Работающий бот с рейтингом ниже 95 (или без рейтинга) мягко останавливается и снова стартует, когда рейтинг вернётся."
+                : "Боты запускаются и останавливаются только вручную. Никакой автоматики — как раньше."}
+            </p>
+            <p className="mt-1 truncate text-[11px] text-zinc-500">
+              {fleetMode?.last_tick_at
+                ? `Последняя проверка: ${fmtKyivTime(fleetMode.last_tick_at)} (Киев)${
+                    fleetMode.last_action ? ` · ${fleetMode.last_action}` : ""
+                  }`
+                : "Авто-проверка ещё не запускалась"}
+            </p>
+          </div>
+          <div className="grid w-full grid-cols-2 gap-2 sm:gap-3 lg:w-[440px]">
+            <button
+              type="button"
+              onClick={() => void changeFleetMode("manual")}
+              disabled={fleetModeBusy || fleetMode?.mode === "manual"}
+              className={`flex flex-col items-start gap-1 rounded-xl border-2 p-3 text-left transition sm:p-4 ${
+                fleetMode?.mode === "manual"
+                  ? "border-white bg-white text-zinc-900 shadow-lg"
+                  : "border-zinc-700 bg-zinc-900/60 text-zinc-300 hover:border-zinc-400 hover:bg-zinc-800"
+              } ${fleetModeBusy ? "opacity-60" : ""}`}
+            >
+              <span className="flex items-center gap-2 text-sm font-bold sm:text-base">
+                <Hand className="h-4 w-4 sm:h-5 sm:w-5" /> Ручной
+              </span>
+              <span className={`text-[11px] ${fleetMode?.mode === "manual" ? "text-zinc-600" : "text-zinc-500"}`}>
+                Только ваши кнопки
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void changeFleetMode("auto")}
+              disabled={fleetModeBusy || fleetMode?.mode === "auto"}
+              className={`flex flex-col items-start gap-1 rounded-xl border-2 p-3 text-left transition sm:p-4 ${
+                fleetMode?.mode === "auto"
+                  ? "border-emerald-400 bg-emerald-500 text-emerald-950 shadow-[0_0_35px_-6px_rgba(16,185,129,0.9)]"
+                  : "border-emerald-800/70 bg-emerald-950/40 text-emerald-200 hover:border-emerald-500 hover:bg-emerald-900/50"
+              } ${fleetModeBusy ? "opacity-60" : ""}`}
+            >
+              <span className="flex items-center gap-2 text-sm font-bold sm:text-base">
+                <Zap className="h-4 w-4 sm:h-5 sm:w-5" /> Авто
+              </span>
+              <span className={`text-[11px] ${fleetMode?.mode === "auto" ? "text-emerald-900" : "text-emerald-400/80"}`}>
+                Рейтинг 95–100
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+
       {/* Header */}
       <div className="mb-6 flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
 <div>

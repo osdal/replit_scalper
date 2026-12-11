@@ -66,6 +66,9 @@ export const botsTable = sqliteTable("bots", {
   stop_reason:        text("stop_reason"),
   // Мягкая остановка: бот доводит текущую позицию и выходит сам (Kill — отдельный эндпоинт).
   stop_requested:     integer("stop_requested", { mode: "boolean" }).notNull().default(false),
+  // Кто инициировал остановку: "manual" | "auto_rating" | null. Авто-режим никогда
+  // не поднимает ботов с stop_source="manual" — ручная остановка приоритетна.
+  stop_source:        text("stop_source"),
   // Relay-only: бот не открывает собственные входы, только позиции из релея testnet.
   relay_only:         integer("relay_only", { mode: "boolean" }).notNull().default(false),
   // Режим цепочки: "off" | "fee_addon_x2" (удвоение позиции на каждом шаге реверса).

@@ -88,6 +88,10 @@ class DbReporter:
         """
         await self._patch({"stop_reason": reason})
 
+    async def report_chain_mode(self, mode: str) -> None:
+        """Обновляет chain_mode в БД/дашборде (авто-сброс x2 после закрытия цикла)."""
+        await self._patch({"chain_mode": mode})
+
     async def get_bot(self) -> Optional[dict]:
         """Читает состояние бота из API (используется для stop_requested)."""
         session = await self._get_session()

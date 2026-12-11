@@ -20,6 +20,7 @@ import gridEngineRouter   from "./grid-engine";
 import liveRouter          from "./live";
 import signalsRouter       from "./signals";
 import internalAccountRouter from "./internal-account";
+import modeRouter from "./mode";
 
 const router = Router();
 
@@ -45,5 +46,6 @@ router.use("/grid-engine",  gridEngineRouter);
 router.use("/live",          liveRouter);
 router.use("/signals",       signalsRouter);
 router.use("/internal-account", internalAccountRouter);
+router.use("/mode",            modeRouter);
 
 export default router;
