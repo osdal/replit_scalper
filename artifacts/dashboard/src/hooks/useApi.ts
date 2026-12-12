@@ -87,6 +87,10 @@ export interface MarketIndicator {
   ema_dev_pct: number | null;
   ema_slope_pct: number | null;
   ema_trend: EmaTrend | null;
+  move_pct: number | null;
+  move_atr: number | null;
+  move_efficiency: number | null;
+  recommendation_score: number | null;
   bars: number;
   updated_at: string;
   error?: string | null;

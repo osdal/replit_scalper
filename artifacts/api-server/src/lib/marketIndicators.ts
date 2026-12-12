@@ -30,9 +30,17 @@ export interface SymbolIndicator {
   ema20: number | null;
   /** Отклонение цены от EMA20, % (price/ema20 - 1). */
   ema_dev_pct: number | null;
-  /** Наклон EMA20 за последние 10 баров, %. */
+  /** Наклон EMA20 за последние 10 баров (40 ч), %. Справочно; в балл не входит. */
   ema_slope_pct: number | null;
   ema_trend: EmaTrend | null;
+  /** Изменение цены за последние 3 закрытых 4h-бара (12 ч), % (со знаком). */
+  move_pct: number | null;
+  /** Ход за 12 ч в единицах ATR(14): |move_pct| / atr_pct. */
+  move_atr: number | null;
+  /** Чистота движения за 12 ч, 0..1: |net| / Σ|Δclose| (Kaufman ER). */
+  move_efficiency: number | null;
+  /** Рекомендательный балл 0..100: свежесть движения × чистота. */
+  recommendation_score: number | null;
   bars: number;
   updated_at: string;
   error?: string | null;
@@ -42,6 +50,11 @@ const ATR_PERIOD = 14;
 const EMA_PERIOD = 20;
 const EMA_SLOPE_BARS = 10;
 const REGIME_WINDOW = 200;
+// «Свежесть» движения: 3 закрытых 4h-бара = 12 часов. Прежний наклон EMA20
+// за 10 баров (40 ч) держал высокий балл ещё 1–2 дня после окончания движения.
+const MOVE_WINDOW_BARS = 3;
+// Ход за окно, который считается максимальным (1 ATR за 12 ч).
+const MOVE_FULL_ATR = 1.0;
 // 400 пятиминутных баров ≈ 33 часа: достаточно для локального режима ATR,
 // но не раздувает вес запросов klines.
 const BARS = 400;
@@ -72,6 +85,10 @@ function emptyIndicator(symbol: string, timeframe: string, error?: string): Symb
     ema_dev_pct: null,
     ema_slope_pct: null,
     ema_trend: null,
+    move_pct: null,
+    move_atr: null,
+    move_efficiency: null,
+    recommendation_score: null,
     bars: 0,
     updated_at: new Date().toISOString(),
     error: error ?? null,
@@ -116,6 +133,34 @@ function atrAtClose(highs: number[], lows: number[], closes: number[], period: n
     out[j + 1] = atr;
   }
   return out;
+}
+
+/**
+ * Рекомендательный балл 0..100 — «идёт ли движение на 4h прямо сейчас».
+ *
+ *   ход 12ч = изменение close за MOVE_WINDOW_BARS (3) закрытых бара;
+ *   сила    = min(|ход 12ч| / (MOVE_FULL_ATR × ATR%), 1);
+ *   чистота = |net| / Σ|Δclose| за те же бары (Kaufman ER, 0..1);
+ *   балл    = 100 × сила × чистота.
+ *
+ * Сила и чистота перемножаются, а не складываются: большой, но рваный ход
+ * (пила) высокого балла не получает. Наклон EMA20 за 40 ч больше не входит:
+ * он держал балл 95+ ещё 1–2 дня после окончания движения.
+ */
+export function recommendationScore(ind: {
+  move_pct?: number | null;
+  atr_pct?: number | null;
+  move_efficiency?: number | null;
+}): number | null {
+  const move = Math.abs(ind.move_pct ?? NaN);
+  const atr = ind.atr_pct;
+  const eff = ind.move_efficiency;
+  if (!Number.isFinite(move) || atr == null || atr <= 0 || eff == null) {
+    return null;
+  }
+  const strength = Math.min(move / (MOVE_FULL_ATR * atr), 1);
+  const purity = Math.max(0, Math.min(1, eff));
+  return Math.round(100 * strength * purity);
 }
 
 function computeIndicator(
@@ -189,6 +234,30 @@ function computeIndicator(
           ? "up"
           : "down";
 
+  // --- Свежесть движения (12 ч) -----------------------------------------
+  // Только закрытые бары: балл не должен прыгать внутри текущей 4h-свечи.
+  const moveFrom = n - 1 - MOVE_WINDOW_BARS;
+  let movePct: number | null = null;
+  let moveAtr: number | null = null;
+  let moveEfficiency: number | null = null;
+  if (moveFrom >= 0) {
+    const from = closes[moveFrom];
+    movePct = (lastClose / from - 1) * 100;
+    let path = 0;
+    for (let i = moveFrom + 1; i < n; i++) {
+      path += Math.abs(closes[i] - closes[i - 1]);
+    }
+    moveEfficiency = path > 0 ? Math.abs(lastClose - from) / path : 0;
+    if (atrPct != null && atrPct > 0) {
+      moveAtr = Math.abs(movePct) / atrPct;
+    }
+  }
+  const recScore = recommendationScore({
+    move_pct: movePct,
+    atr_pct: atrPct,
+    move_efficiency: moveEfficiency,
+  });
+
   return {
     symbol,
     timeframe,
@@ -202,6 +271,11 @@ function computeIndicator(
     ema_dev_pct: emaDevPct != null ? Number(emaDevPct.toFixed(4)) : null,
     ema_slope_pct: emaSlopePct != null ? Number(emaSlopePct.toFixed(4)) : null,
     ema_trend: emaTrend,
+    move_pct: movePct != null ? Number(movePct.toFixed(4)) : null,
+    move_atr: moveAtr != null ? Number(moveAtr.toFixed(3)) : null,
+    move_efficiency:
+      moveEfficiency != null ? Number(moveEfficiency.toFixed(3)) : null,
+    recommendation_score: recScore,
     bars: n,
     updated_at: new Date().toISOString(),
     error: null,

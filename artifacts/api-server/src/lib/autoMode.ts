@@ -16,7 +16,7 @@ import { isDailyLossTripped } from "../routes/live";
  * дашбордом.
  *
  * Правила авто-режима:
- *  • рейтинг 95–100 (гибридный балл 4h: 60% наклон EMA20 + 40% качество/ATR)
+ *  • рейтинг 95–100 (свежее движение на 4h: ход за 12 ч в ATR × чистота)
  *    и бот tradable (armed=1, не relay_only) → запускаем;
  *  • работающий бот с рейтингом <95 или без рейтинга → мягкая остановка
  *    (stop_source="auto_rating"), позиция доводится до флэта;
@@ -78,21 +78,9 @@ export function setAutoMode(mode: AutoMode): AutoModeState {
   return next;
 }
 
-/**
- * Зеркало recommendationScore из дашборда (RecommendationsTab.tsx): те же
- * входные данные /api/indicators (4h, только закрытые свечи), 0–100.
- */
-export function recommendationScore(ind: {
-  ema_slope_pct?: number | null;
-  atr_pct?: number | null;
-}): number {
-  const slope = Math.abs(ind.ema_slope_pct ?? 0);
-  const strength = Math.min(slope / 2, 1); // 2% наклона = максимум
-  const atr = ind.atr_pct;
-  const quality = atr != null && atr > 0 ? Math.min(slope / (1.5 * atr), 1) : strength;
-  return Math.round(100 * (0.6 * strength + 0.4 * quality));
-}
-
+// Балл считает marketIndicators (единый источник для API и дашборда):
+// свежесть движения за 12 ч × чистота хода. Наклон EMA20 за 40 ч больше не
+// участвует — именно он держал рейтинг 95+ после окончания движения.
 const AUTO_MIN_SCORE = 95;
 const AUTO_MAX_SCORE = 100;
 
@@ -145,10 +133,10 @@ export async function autoModeTick(): Promise<void> {
     const batchInd = await getSymbolIndicators(needScore, "4h");
     for (const ind of batchInd) {
       const symbol = String(ind.symbol).toUpperCase();
-      if (ind.error || ind.ema_slope_pct == null) {
-        indicators.set(symbol, { score: null, error: ind.error ?? "no ema_slope" });
+      if (ind.error || ind.recommendation_score == null) {
+        indicators.set(symbol, { score: null, error: ind.error ?? "no fresh move" });
       } else {
-        indicators.set(symbol, { score: recommendationScore(ind) });
+        indicators.set(symbol, { score: ind.recommendation_score });
       }
     }
 

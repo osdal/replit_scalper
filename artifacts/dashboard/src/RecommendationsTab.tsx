@@ -4,7 +4,7 @@ import { Badge } from "./components/ui/badge";
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "./components/ui/table";
-import { ArrowDown, ArrowUp, Minus, RefreshCw, Sparkles } from "lucide-react";
+import { RefreshCw, Sparkles } from "lucide-react";
 import { startBot, stopBot, type MarketIndicator } from "./hooks/useApi";
 import { Button } from "./components/ui/button";
 export interface RecommendationBot {
@@ -23,7 +23,7 @@ interface Props {
   onChanged?: () => void;
 }
 
-type SortKey = "score" | "atr" | "ema" | "slope" | "symbol";
+type SortKey = "score" | "atr" | "ema" | "move" | "symbol";
 type FilterKey = "all" | "running" | "stopped" | "open" | "flat";
 
 function fmtPct(n: number | null | undefined, d = 2) {
@@ -42,30 +42,26 @@ function fmtPrice(n: number | null | undefined) {
 }
 
 /**
- * Рекомендательный балл 0..100 — сила тренда EMA20 на 4h с поправкой на
- * волатильность (ATR). Состояние бота (запущен/остановлен, позиция, ожидание
- * флэта) в балл не входит: оно менялось от событий бота и переставляло список.
+ * Рекомендательный балл 0..100 — «идёт ли движение на 4h прямо сейчас».
+ * Считается на сервере в marketIndicators.ts (единый источник с авто-режимом):
  *
- *   сила    = min(|наклон EMA20 за 10 баров| / 2%, 1)
- *   качество = min(|наклон| / (1.5 × ATR%), 1)   // тренд против шума
- *   балл    = 100 × (0.6 × сила + 0.4 × качество)
+ *   ход 12ч = изменение close за 3 последних закрытых 4h-бара;
+ *   сила    = min(|ход 12ч| / (1.0 × ATR%), 1);
+ *   чистота = |net| / Σ|Δclose| за те же бары (Kaufman ER, 0..1);
+ *   балл    = 100 × сила × чистота.
  *
- * ATR — знаменатель «шума», а не плюс за волатильность: монета, которая просто
- * дёргается вбок с большим ATR, высокий балл не получит. Если ATR ещё не
- * посчитан (нет данных), качество приравниваем к силе.
+ * Произведение, а не сумма: большой, но рваный ход (пила) балла не получает.
+ * Наклон EMA20 за 40 ч больше не участвует — он держал 95+ ещё 1–2 дня после
+ * окончания движения. Состояние бота (запущен/позиция/ждёт флэт) не входит.
  */
-export function recommendationScore(ind: MarketIndicator): number {
-  const slope = Math.abs(ind.ema_slope_pct ?? 0);
-  const strength = Math.min(slope / 2, 1); // 2% наклона = максимум
-  const atr = ind.atr_pct;
-  const quality = atr != null && atr > 0 ? Math.min(slope / (1.5 * atr), 1) : strength;
-  return Math.round(100 * (0.6 * strength + 0.4 * quality));
+export function recommendationScore(ind: MarketIndicator): number | null {
+  return ind.recommendation_score ?? null;
 }
 
 function verdict(score: number): { label: string; cls: string } {
-  if (score >= 70) return { label: "сильная", cls: "bg-emerald-500/15 text-emerald-300 border-emerald-500/40" };
-  if (score >= 50) return { label: "умеренная", cls: "bg-yellow-500/15 text-yellow-300 border-yellow-500/40" };
-  return { label: "слабая", cls: "bg-red-500/15 text-red-300 border-red-500/40" };
+  if (score >= 70) return { label: "сильное", cls: "bg-emerald-500/15 text-emerald-300 border-emerald-500/40" };
+  if (score >= 50) return { label: "умеренное", cls: "bg-yellow-500/15 text-yellow-300 border-yellow-500/40" };
+  return { label: "слабое", cls: "bg-red-500/15 text-red-300 border-red-500/40" };
 }
 
 function atrCls(regime: MarketIndicator["atr_regime"]) {
@@ -75,17 +71,6 @@ function atrCls(regime: MarketIndicator["atr_regime"]) {
   return "bg-zinc-800 text-zinc-400 border-zinc-700";
 }
 
-function TrendCell({ trend, value }: { trend: MarketIndicator["ema_trend"]; value: number | null }) {
-  if (trend == null) return <span className="text-zinc-500">—</span>;
-  const Icon = trend === "up" ? ArrowUp : trend === "down" ? ArrowDown : Minus;
-  const cls = trend === "up" ? "text-emerald-400" : trend === "down" ? "text-red-400" : "text-zinc-400";
-  return (
-    <span className={`inline-flex items-center gap-1 font-mono ${cls}`}>
-      <Icon className="w-3.5 h-3.5" />
-      {value != null ? `${value >= 0 ? "+" : ""}${value.toFixed(3)}%` : "—"}
-    </span>
-  );
-}
 
 export default function RecommendationsTab({ indicators, bots, loading, onChanged }: Props) {
   const [sortKey, setSortKey] = useState<SortKey>("score");
@@ -130,22 +115,23 @@ export default function RecommendationsTab({ indicators, bots, loading, onChange
       })
       .sort((a, b) => {
         if (sortKey === "score") {
-          // При равном балле (оба 100) сортируем по фактической силе наклона,
-          // чтобы внутри «сотни» первыми шли самые крутые тренды.
-          return b.score - a.score
-            || Math.abs(b.ind.ema_slope_pct ?? 0) - Math.abs(a.ind.ema_slope_pct ?? 0)
+          // При равном балле (оба 100) первыми идут те, у кого больше ход
+          // за 12 ч в ATR и чище движение.
+          return (b.score ?? -1) - (a.score ?? -1)
+            || (b.ind.move_atr ?? 0) - (a.ind.move_atr ?? 0)
+            || (b.ind.move_efficiency ?? 0) - (a.ind.move_efficiency ?? 0)
             || a.ind.symbol.localeCompare(b.ind.symbol);
         }
         if (sortKey === "atr") return (b.ind.atr_pct ?? -1) - (a.ind.atr_pct ?? -1) || a.ind.symbol.localeCompare(b.ind.symbol);
         if (sortKey === "ema") return Math.abs(b.ind.ema_dev_pct ?? 0) - Math.abs(a.ind.ema_dev_pct ?? 0) || a.ind.symbol.localeCompare(b.ind.symbol);
-        if (sortKey === "slope") return Math.abs(b.ind.ema_slope_pct ?? 0) - Math.abs(a.ind.ema_slope_pct ?? 0) || a.ind.symbol.localeCompare(b.ind.symbol);
+        if (sortKey === "move") return (b.ind.move_atr ?? -1) - (a.ind.move_atr ?? -1) || a.ind.symbol.localeCompare(b.ind.symbol);
         return a.ind.symbol.localeCompare(b.ind.symbol);
       });
   }, [indicators, botBySymbol, sortKey, filter]);
 
-  const strong = rows.filter((r) => r.score >= 70).length;
-  const moderate = rows.filter((r) => r.score >= 50 && r.score < 70).length;
-  const weak = rows.filter((r) => r.score < 50).length;
+  const strong = rows.filter((r) => (r.score ?? -1) >= 70).length;
+  const moderate = rows.filter((r) => (r.score ?? -1) >= 50 && (r.score ?? -1) < 70).length;
+  const weak = rows.filter((r) => (r.score ?? -1) < 50).length;
   const updatedAt = indicators.reduce<string | null>((acc, i) => {
     if (!i.updated_at) return acc;
     return !acc || i.updated_at > acc ? i.updated_at : acc;
@@ -165,13 +151,13 @@ export default function RecommendationsTab({ indicators, bots, loading, onChange
       <CardContent className="space-y-3">
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-emerald-300">
-            сильная: {strong}
+            сильное: {strong}
           </span>
           <span className="rounded-full border border-yellow-500/40 bg-yellow-500/15 px-2 py-0.5 text-yellow-300">
-            умеренная: {moderate}
+            умеренное: {moderate}
           </span>
           <span className="rounded-full border border-red-500/40 bg-red-500/15 px-2 py-0.5 text-red-300">
-            слабая: {weak}
+            слабое: {weak}
           </span>
           <span className="text-zinc-500">всего: {rows.length}</span>
           {updatedAt && (
@@ -193,7 +179,7 @@ export default function RecommendationsTab({ indicators, bots, loading, onChange
                 <option value="score">по баллу (убывание)</option>
                 <option value="atr">по ATR% (убывание)</option>
                 <option value="ema">по отклонению от EMA20 (убывание)</option>
-                <option value="slope">по наклону EMA20 (убывание)</option>
+                <option value="move">по ходу за 12ч (×ATR, убывание)</option>
                 <option value="symbol">по символу (А–Я)</option>
               </select>
             </label>
@@ -213,7 +199,7 @@ export default function RecommendationsTab({ indicators, bots, loading, onChange
             </label>
           </div>
           <div className="text-xs text-zinc-500">
-            ATR14% и EMA20 считаются по 4h klines, кэш ~2 мин
+            ATR14%, ход 12ч и чистота — по закрытым 4h klines, кэш ~2 мин
           </div>
         </div>
 
@@ -233,7 +219,7 @@ export default function RecommendationsTab({ indicators, bots, loading, onChange
                   <TableHead className="text-right text-zinc-400">ATR 14</TableHead>
                   <TableHead className="text-right text-zinc-400">EMA20</TableHead>
                   <TableHead className="text-right text-zinc-400">Цена / EMA20</TableHead>
-                  <TableHead className="text-right text-zinc-400">Наклон EMA20</TableHead>
+                  <TableHead className="text-right text-zinc-400">Ход 12ч</TableHead>
                   <TableHead className="text-zinc-400">Бот</TableHead>
                   <TableHead className="text-zinc-400">Позиция</TableHead>
                   <TableHead className="text-zinc-400">Управление</TableHead>
@@ -241,7 +227,7 @@ export default function RecommendationsTab({ indicators, bots, loading, onChange
               </TableHeader>
               <TableBody>
                 {rows.map(({ ind, bot, score }, idx) => {
-                  const v = verdict(score);
+                  const v = score != null ? verdict(score) : null;
                   return (
                     <TableRow key={`${ind.symbol}-${ind.timeframe}`} className="border-zinc-800">
                       <TableCell className="text-xs text-zinc-600">{idx + 1}</TableCell>
@@ -265,8 +251,10 @@ export default function RecommendationsTab({ indicators, bots, loading, onChange
                       </TableCell>
                       <TableCell>
                         <div className="flex items-center gap-1.5">
-                          <span className="font-mono font-semibold">{score}</span>
-                          <span className={`rounded border px-1.5 py-0.5 text-[10px] ${v.cls}`}>{v.label}</span>
+                          <span className="font-mono font-semibold">{score ?? "—"}</span>
+                          {v && (
+                            <span className={`rounded border px-1.5 py-0.5 text-[10px] ${v.cls}`}>{v.label}</span>
+                          )}
                         </div>
                       </TableCell>
                       <TableCell className="text-right font-mono text-zinc-300">
@@ -296,7 +284,25 @@ export default function RecommendationsTab({ indicators, bots, loading, onChange
                         </span>
                       </TableCell>
                       <TableCell className="text-right">
-                        <TrendCell trend={ind.ema_trend} value={ind.ema_slope_pct} />
+                        <div className="flex flex-col items-end">
+                          <span
+                            className={`font-mono ${
+                              ind.move_pct == null
+                                ? "text-zinc-500"
+                                : ind.move_pct >= 0
+                                  ? "text-emerald-400"
+                                  : "text-red-400"
+                            }`}
+                          >
+                            {fmtPct(ind.move_pct)}
+                          </span>
+                          <span className="text-[10px] text-zinc-500">
+                            {ind.move_atr != null ? `${ind.move_atr.toFixed(2)}× ATR` : "—"}
+                            {ind.move_efficiency != null
+                              ? ` · чистота ${Math.round(ind.move_efficiency * 100)}%`
+                              : ""}
+                          </span>
+                        </div>
                       </TableCell>
                       <TableCell>
                         {bot ? (
@@ -361,9 +367,11 @@ export default function RecommendationsTab({ indicators, bots, loading, onChange
         <details className="rounded-lg border border-zinc-800 bg-zinc-950/40 px-3 py-2 text-xs text-zinc-400">
           <summary className="cursor-pointer text-zinc-300">Как считается балл (0–100)</summary>
           <div className="mt-2 space-y-1">
-            <div>• гибрид: 60% сила наклона EMA20 на 4h (2% за 10 баров = максимум) + 40% качество тренда;</div>
-            <div>• качество = |наклон| / ATR: насколько направленный ход больше типичного размаха одной 4h-свечи (1.5× и больше = максимум);</div>
-            <div>• ATR здесь — знаменатель «шума», а не бонус за волатильность; состояние бота (запущен/остановлен, позиция) в балл не входит;</div>
+            <div>• балл = 100 × сила × чистота, где считается только последние 12 часов (3 закрытых 4h-бара);</div>
+            <div>• сила = |ход за 12ч| / ATR: ход на 1 ATR и больше = максимум; ATR — знаменатель «шума», а не бонус за волатильность;</div>
+            <div>• чистота = |итоговый ход| / сумма всех движений внутри окна (0..1): 100% = без откатов, низкая = пила;</div>
+            <div>• наклон EMA20 за 40 часов больше не участвует: он держал балл высоким ещё 1–2 дня после окончания движения;</div>
+            <div>• состояние бота (запущен/остановлен, позиция) в балл не входит;</div>
             <div className="pt-1 text-zinc-500">
               Это рекомендательная эвристика для сортировки, а не сигнал к входу. Она не влияет на решения ботов.
             </div>
