@@ -94,6 +94,11 @@ class Config:
                                                # сверх виртуального SL. Виртуальный SL (reverse-стратегия) НЕ трогается.
     exchange_sl_backstop_pct: float = 2.0      # Насколько backstop шире виртуального SL: LONG trigger = sl*(1-pct/100),
                                                # SHORT trigger = sl*(1+pct/100). 2.0 = на 2% дальше уровня SL.
+    exchange_sl_backstop_working_type: str = "CONTRACT_PRICE"  # По какой цене тикает биржевой STOP_MARKET:
+                                               # CONTRACT_PRICE (last price) — стоп не срабатывает от выброса mark price
+                                               # на тонких парах; MARK_PRICE — защита от манипуляций тонкой книгой,
+                                               # но даёт преждевременные стопы (WLFI 12.12: mark 0.006574 при
+                                               # контрактной цене 0.00654). Допустимые значения: CONTRACT_PRICE|MARK_PRICE.
     reverse_breakeven_pct: float = 0.5     # % от SL, на который ставится TP обратной ноги от уровня SL:
                                            # LONG TP = sl*(1-pct/100), SHORT TP = sl*(1+pct/100). Хедж сайзится
                                            # ровно в безубыток: Qh = Qo * |E - P3| / |S - P3|.
@@ -223,6 +228,7 @@ HOT_RELOAD_FIELDS = frozenset({
     "reverse_profit_pct", "reverse_fee_buffer_pct", "taker_fee_pct", "maker_fee_pct",
     "chain_mode", "chain_addon_per_10usd",
     "exchange_sl_backstop_enabled", "exchange_sl_backstop_pct",
+    "exchange_sl_backstop_working_type",
     # LLM-фильтр (влияет только на новые сигналы).
     "llm_enabled", "llm_mock", "llm_confidence_threshold", "llm_calls_per_min",
     "llm_per_symbol_cooldown_min", "llm_backoff_sec", "llm_short_backoff_sec",

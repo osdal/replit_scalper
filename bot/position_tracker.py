@@ -1410,6 +1410,9 @@ class PositionTracker:
         close_notional = 0.0
         commission = 0.0
         realized = 0.0
+        # orderId закрывающих филлов: по ним классификатор stale-close
+        # определяет, что позицию снял биржевой backstop (clientOrderId botsl_*).
+        close_order_ids: list = []
         for f, t_ms, q, pr in parsed:
             # Исключаем филлы предыдущих циклов (до входа) и всё, что позже
             # фактического флэта (это уже следующий цикл).
@@ -1427,9 +1430,13 @@ class PositionTracker:
                 continue
             close_qty += q
             close_notional += q * pr
+            oid = f.get("orderId")
+            if oid is not None and oid not in close_order_ids:
+                close_order_ids.append(oid)
         exit_price = (close_notional / close_qty) if close_qty > 0 else None
         return {
             "exit_price": exit_price,
+            "close_order_ids": close_order_ids,
             "close_qty": close_qty,
             "commission": commission,
             "realized": realized,

@@ -789,6 +789,20 @@ class OrderManager:
 
             client_algo_id = f"botsl_{self.cfg.symbol[:10]}_{key}"
 
+            # Тип цены триггера: CONTRACT_PRICE (last) по умолчанию, чтобы
+            # выброс mark price на тонкой паре не снимал позицию раньше
+            # реальной цены. MARK_PRICE остаётся опцией через конфиг.
+            working_type = str(
+                getattr(self.cfg, "exchange_sl_backstop_working_type", "CONTRACT_PRICE")
+                or "CONTRACT_PRICE"
+            ).upper()
+            if working_type not in ("MARK_PRICE", "CONTRACT_PRICE"):
+                self.log.warning(
+                    f"[BACKSTOP] Unknown working_type={working_type!r} — "
+                    f"falling back to CONTRACT_PRICE"
+                )
+                working_type = "CONTRACT_PRICE"
+
             # Биржа держит только один closePosition-ордер на направление
             # (-4130). Убираем «осиротевший» стоп/условный TP, оставшийся от
             # прошлого запуска или ручной постановки, иначе свой стоп не встанет.
@@ -802,7 +816,7 @@ class OrderManager:
                     type="STOP_MARKET",
                     triggerPrice=trigger_price,
                     closePosition="true",
-                    workingType="MARK_PRICE",
+                    workingType=working_type,
                     clientAlgoId=client_algo_id,
                 )
 
@@ -837,6 +851,7 @@ class OrderManager:
             self.log.info(
                 f"[BACKSTOP] Exchange stop placed | {direction} side={side} "
                 f"trigger={trigger_price} sl={sl_price} pct={pct}% exact={use_exact} "
+                f"workingType={working_type} "
                 f"qty={qty} clientAlgoId={client_algo_id} algoId={algo_id}"
             )
             return algo_id

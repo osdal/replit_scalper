@@ -1087,6 +1087,7 @@ async def _ensure_exchange_protection(order_mgr, cfg, pos, log, tracker=None) ->
     key = "long" if pos.direction == "LONG" else "short"
     expected_client_algo_id = f"botsl_{symbol[:10]}_{key}"
     live_algo_id = None
+    live_order = None
     try:
         algo_orders = await order_mgr.client.futures_get_open_algo_orders(symbol=symbol)
     except Exception as e:
@@ -1100,11 +1101,37 @@ async def _ensure_exchange_protection(order_mgr, cfg, pos, log, tracker=None) ->
             and str(raw_id) == str(pos.backstop_algo_id)
         )
         if cid == expected_client_algo_id or saved_matches:
+            live_order = o
             try:
                 live_algo_id = int(raw_id)
             except (TypeError, ValueError):
                 live_algo_id = None
             break
+    # Тип цены триггера стопа должен совпадать с конфигом. Старые стопы могли
+    # встать по MARK_PRICE: на тонкой паре выброс mark price снимает позицию
+    # раньше реальной цены (WLFI 12.12: mark 0.006574 при контрактной 0.00654).
+    # Переставляем такой стоп, иначе фикс конфига не применялся бы к живой позиции.
+    want_working_type = str(
+        getattr(cfg, "exchange_sl_backstop_working_type", "CONTRACT_PRICE")
+        or "CONTRACT_PRICE"
+    ).upper()
+    live_working_type = str((live_order or {}).get("workingType") or "").upper()
+    if live_algo_id is not None and live_working_type and live_working_type != want_working_type:
+        log.warning(
+            f"[SYNC] Backstop workingType={live_working_type} != {want_working_type} "
+            f"— re-placing stop | algoId={live_algo_id}"
+        )
+        try:
+            await order_mgr.client.futures_cancel_algo_order(
+                symbol=symbol, algoId=live_algo_id
+            )
+            live_algo_id = None
+            pos.backstop_algo_id = None
+            order_mgr.backstop_algo_id = None
+        except Exception as e:
+            # Не сняли старый стоп — второй closePosition биржа не даст (-4130),
+            # поэтому оставляем как есть до следующего цикла.
+            log.warning(f"[SYNC] Could not cancel old backstop {live_algo_id}: {e}")
     if live_algo_id is not None:
         order_mgr.backstop_algo_id = live_algo_id
         pos.backstop_algo_id = live_algo_id
@@ -1351,6 +1378,37 @@ async def _stale_backstop_executed(cfg, order_mgr, algo_id, log) -> bool:
     return bool(actual) and status in ("TRIGGERED", "FINISHED", "FILLED")
 
 
+async def _stale_backstop_fill_matches(cfg, order_mgr, summary, log) -> bool:
+    """True, если закрывающий филл цикла — биржевой backstop (clientOrderId botsl_*).
+
+    userTrades не отдаёт clientOrderId, поэтому по orderId закрывающих филлов
+    читаем сам ордер и сверяем префикс. Работает и когда algoId потерян
+    (рестарт, старое состояние позиции) — в отличие от проверки статуса
+    algo-ордера в _stale_backstop_executed.
+    """
+    client = getattr(order_mgr, "client", None) if order_mgr is not None else None
+    if client is None or not isinstance(summary, dict):
+        return False
+    order_ids = summary.get("close_order_ids") or []
+    if not order_ids:
+        return False
+    symbol = getattr(cfg, "symbol", None) or getattr(getattr(order_mgr, "cfg", None), "symbol", None)
+    for oid in list(order_ids)[-5:]:
+        try:
+            order = await client.futures_get_order(symbol=symbol, orderId=int(oid))
+        except Exception as e:
+            log.debug(f"[SYNC] backstop fill order lookup failed | orderId={oid}: {e}")
+            continue
+        cid = str((order or {}).get("clientOrderId") or "")
+        if cid.startswith("botsl_"):
+            log.info(
+                f"[SYNC] stale close is an exchange backstop fill | "
+                f"orderId={oid} clientOrderId={cid}"
+            )
+            return True
+    return False
+
+
 async def _classify_stale_close_reason(
     cfg, tracker, order_mgr, log, *,
     pos=None, direction: str = "LONG", entry_ms: int = 0,
@@ -1363,15 +1421,18 @@ async def _classify_stale_close_reason(
     paper            -> paper_close (филлов нет);
     live reverse     -> REVERSE_BACKSTOP (stop реально исполнился) /
                         REVERSE_BE (выход у TP) / REVERSE_MARKET;
-    live non-reverse -> TP1 / TP2 (закрывающий филл у уровня) / stale_close.
-    "SL" не выдаётся никогда: он допустим только при фактическом исполнении
-    stop-ордера, а здесь биржа уже во флэте и причина из ордеров неизвестна.
+    live non-reverse -> TP1 / TP2 (закрывающий филл у уровня) / SL
+                        (исполнился биржевой backstop) / stale_close.
+    "SL" выдаётся только при ФАКТИЧЕСКОМ исполнении биржевого стопа: статус
+    algo-ордера TRIGGERED/FINISHED либо clientOrderId закрывающего филла
+    начинается с "botsl_". Если ни то, ни другое не подтверждается — stale_close.
     """
     eff_mode = mode or getattr(pos, "mode", None) or cfg.mode or "live"
     if eff_mode == "paper":
         return "paper_close"
 
     exit_price = None
+    summary = None
     if entry_ms > 0 and tracker is not None:
         try:
             summary = await tracker._exchange_cycle_summary(entry_ms, direction)
@@ -1410,6 +1471,14 @@ async def _classify_stale_close_reason(
     ex_tp1 = float(getattr(pos, "exchange_tp_price", 0.0) or 0.0) if pos is not None else 0.0
     if ex_tp1 > 0 and _matches(ex_tp1):
         return "TP1"
+
+    # SL: позицию снял биржевой backstop (алго STOP_MARKET closePosition).
+    # Его филл не совпадает ни с TP-уровнем, ни с exchange_tp_price, поэтому
+    # раньше такой плановый стоп уходил в БД как необъяснимый stale_close.
+    if await _stale_backstop_executed(cfg, order_mgr, backstop_algo_id, log):
+        return "SL"
+    if await _stale_backstop_fill_matches(cfg, order_mgr, summary, log):
+        return "SL"
     return "stale_close"
 
 
