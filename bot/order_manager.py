@@ -22,6 +22,7 @@ from config import (
     chain_step_is_x2,
     reload_config_if_changed,
     reverse_w_pct_for_step,
+    x2_max_atr_mult,
 )
 from rate_limit import is_ban_error, is_rate_limit_error, reset_ban_state, wait_for_ban
 from strategy import Signal
@@ -85,6 +86,13 @@ def _env_flag(name: str, default: str = "true") -> bool:
     return (os.getenv(name) or default).strip().lower() not in (
         "0", "false", "no", "off",
     )
+
+
+# TTL кэша ATR для волатильностного гейта x2. Гейт вызывается на каждой
+# попытке открыть ногу, а отказы (маржа/биржа) идут сериями по несколько в
+# минуту — свечи за это время не меняются, отдельный REST-вызов на попытку
+# не нужен.
+X2_ATR_CACHE_SEC = 60.0
 
 
 # Пред-проверка свободной маржи перед market-ордером reverse-ноги (ZEC #67693:
@@ -271,6 +279,11 @@ class OrderManager:
         self._max_leverage_cache: Optional[int] = None
         # Кэш equity (с нереализованным PnL) для расчёта реф-депозита backstop.
         self._equity_cache = {"value": None, "ts": 0.0}
+        # Кэш ATR(%) рабочего таймфрейма для волатильностного гейта x2.
+        self._atr_cache = {"value": None, "ts": 0.0}
+        # Последняя измеренная волатильность на x2-ноге (для лога [CHAIN_X2]).
+        self._last_x2_atr_pct: Optional[float] = None
+        self._last_x2_sl_atr_mult: Optional[float] = None
         # Последнее залогированное (configured, effective) для [LEVERAGE] clamped,
         # чтобы логировать зажим на старте и при каждом изменении, но не каждый вход.
         self._last_leverage_log: Optional[Tuple[int, int]] = None
@@ -1301,6 +1314,107 @@ class OrderManager:
         q = S_total - N
         return T, S_total, q, f_in, f_out, p, w
 
+    # ------------------------------------------------------------------ #
+    #  Волатильностный гейт x2 (см. config.x2_max_atr_mult)              #
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _atr_pct_from_df(df, period: int = 14) -> Optional[float]:
+        """ATR(%) последнего бара по свечам df (колонки high/low/close).
+
+        Тот же ATR, что в strategy.calculate_indicators: TR = max(H-L, |H-C_prev|,
+        |L-C_prev|), сглаживание Уайлдера. Возвращает ATR/last_close*100.
+        """
+        try:
+            highs = [float(x) for x in df["high"].tolist()]
+            lows = [float(x) for x in df["low"].tolist()]
+            closes = [float(x) for x in df["close"].tolist()]
+        except Exception:
+            return None
+        n = len(closes)
+        period = max(int(period or 14), 1)
+        if n < period + 1:
+            return None
+        trs = []
+        for i in range(1, n):
+            trs.append(max(
+                highs[i] - lows[i],
+                abs(highs[i] - closes[i - 1]),
+                abs(lows[i] - closes[i - 1]),
+            ))
+        atr = sum(trs[:period]) / period
+        for tr in trs[period:]:
+            atr = (atr * (period - 1) + tr) / period
+        last = closes[-1]
+        if last <= 0 or atr <= 0:
+            return None
+        return atr / last * 100.0
+
+    async def _atr_pct_now(self) -> Optional[float]:
+        """ATR(%) рабочего таймфрейма символа с кэшем X2_ATR_CACHE_SEC.
+
+        None — данные недоступны (нет клиента / ошибка REST). Никогда не бросает:
+        гейт fail-closed, т.е. при None x2 не включается.
+        """
+        now = time.monotonic()
+        cache = getattr(self, "_atr_cache", None)
+        if cache is None:
+            cache = self._atr_cache = {"value": None, "ts": 0.0}
+        if cache["ts"] and (now - cache["ts"]) < X2_ATR_CACHE_SEC:
+            return cache["value"]
+        value: Optional[float] = None
+        client = getattr(self, "client", None)
+        if client is not None:
+            interval = str(getattr(self.cfg, "timeframe", "5m") or "5m")
+            period = int(getattr(self.cfg, "adx_period", 14) or 14)
+            try:
+                from market_data import get_recent_klines
+                df = await get_recent_klines(
+                    client, self.cfg.symbol, interval, limit=max(period * 4, 100)
+                )
+                value = self._atr_pct_from_df(df, period)
+            except Exception as e:
+                self.log.warning(
+                    f"[CHAIN_X2] ATR fetch failed | {self.cfg.symbol} {interval}: {e}"
+                )
+                value = None
+        cache["value"] = value
+        cache["ts"] = now
+        return value
+
+    async def _x2_allowed_by_vol(self, step: int) -> bool:
+        """Разрешена ли x2-нога по волатильности (SL >= mult x ATR).
+
+        Fail-closed: если ATR неизвестен, x2 не включаем и нога считается
+        обычной цепочкой. Решение и замер пишутся в лог.
+        """
+        mult_required = x2_max_atr_mult()
+        if mult_required <= 0:
+            return True
+        atr_pct = await self._atr_pct_now()
+        try:
+            sl_pct = float(getattr(self.cfg, "sl_pct", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            sl_pct = 0.0
+        mult = (sl_pct / atr_pct) if (atr_pct and atr_pct > 0) else None
+        self._last_x2_atr_pct = atr_pct
+        self._last_x2_sl_atr_mult = mult
+        if mult is None or sl_pct <= 0:
+            self.log.warning(
+                f"[CHAIN_X2_SKIP] symbol={self.cfg.symbol} step={step} "
+                f"volatility unknown (atr_pct={atr_pct}, sl_pct={sl_pct}) "
+                f"— x2 off, plain chain"
+            )
+            return False
+        if mult < mult_required:
+            self.log.info(
+                f"[CHAIN_X2_SKIP] symbol={self.cfg.symbol} step={step} "
+                f"atr_pct={atr_pct:.3f}% sl_pct={sl_pct:.3f}% "
+                f"sl/atr={mult:.2f} < {mult_required:.2f} — volatile: "
+                f"x2 off, plain chain"
+            )
+            return False
+        return True
+
     def _chain_x2_sizing(
         self, P: float, N: float, net_realized: float, U_eff: float,
         new_dir: str,
@@ -1766,6 +1880,13 @@ class OrderManager:
         # Ноги 1–4 (включая первый reverse step=0) сайзятся обычной unified-
         # формулой, как в chain_mode=off; TP/SL/комиссии у них тоже обычные.
         is_x2 = chain_step_is_x2(self.cfg, step)
+        # Волатильностный гейт: на шумном символе SL 0.5% стоит внутри ATR —
+        # удваивать такую ногу нельзя (серии стопов = крупный убыток). Если
+        # гейт не пропускает, нога считается обычной цепочкой (is_x2=False).
+        # Без клиента (paper/юнит-тесты) мерить нечем — поведение прежнее.
+        if is_x2 and getattr(self, "client", None) is not None:
+            if not await self._x2_allowed_by_vol(step):
+                is_x2 = False
         # Единый fee/profit-aware сайзинг: используется и для 1-го reverse, и для
         # шагов цепочки. None → сайзинг невозможен (denominator/|S_total| <= 0).
         if is_x2:
@@ -1780,12 +1901,17 @@ class OrderManager:
             _loss = max(0.0, -(nr + U_eff))
             _pos_units = abs(S_total)
             _order_units = abs(q)
+            _atr_pct = getattr(self, "_last_x2_atr_pct", None)
+            _sl_mult = getattr(self, "_last_x2_sl_atr_mult", None)
+            _vol = ""
+            if _atr_pct:
+                _vol = f" atr_pct={_atr_pct:.3f} sl_atr={(f'{_sl_mult:.2f}' if _sl_mult else '?')}"
             self.log.info(
                 f"[CHAIN_X2] symbol={self.cfg.symbol} step={step} dir={new_dir} "
                 f"pos_units={_pos_units:.6f} pos_usd={_pos_units * P:.2f} "
                 f"order_units={_order_units:.6f} order_usd={_order_units * P:.2f} signed_q={q:.6f} "
                 f"tp_pct={w * 100.0:.4f} T={T:.8f} P={P:.8f} "
-                f"cycle_loss_usd={_loss:.6f} net_realized={nr:.6f} U_eff={U_eff:.6f}"
+                f"cycle_loss_usd={_loss:.6f} net_realized={nr:.6f} U_eff={U_eff:.6f}{_vol}"
             )
         # Итоговая цель TP. Если после фактического филла делается top-up до
         # требуемого нетто — цель пересчитывается от ФАКТИЧЕСКОГО входа (T2),

@@ -345,6 +345,33 @@ def chain_step_is_x2(cfg: "Config", step: Optional[int]) -> bool:
     return chain_mode_x2(cfg) and n >= X2_MIN_STEP
 
 
+# --------------------------------------------------------------------------- #
+#  Волатильностный гейт для x2.
+# --------------------------------------------------------------------------- #
+# x2 удваивает ПОЗИЦИЮ на каждой следующей ноге, а SL в fee_addon_x2
+# фиксирован (cfg.sl_pct, обычно 0.5%). Если ATR символа сопоставим с этим
+# SL, стоп стоит «в шуме»: нога получает стоп за стопом, а удвоение
+# превращает серию мелких убытков в один крупный (ZEC #67693: 10 ног,
+# 9 стопов по 0.5%, итог -9.5$ при депозите ~31$).
+# Гейт разрешает x2 только когда SL не меньше X2_MAX_ATR_MULT ATR рабочего
+# таймфрейма, т.е. стоп стоит дальше рыночного шума. 0 — гейт выключен.
+# Значение читается из env на каждой ноге, поэтому меняется без рестарта
+# контейнера (env процесса) — но для live нужен рестарт процесса бота.
+X2_MAX_ATR_MULT_DEFAULT = 2.0
+
+
+def x2_max_atr_mult() -> float:
+    """SL/ATR-порог для x2 (env X2_MAX_ATR_MULT, 0 = гейт выключен)."""
+    raw = (os.getenv("X2_MAX_ATR_MULT", "") or "").strip()
+    if not raw:
+        return X2_MAX_ATR_MULT_DEFAULT
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return X2_MAX_ATR_MULT_DEFAULT
+    return max(0.0, value)
+
+
 def reset_chain_mode_after_cycle(cfg: "Config", config_path: str) -> bool:
     """Сбрасывает chain_mode в off после полного закрытия цикла.
 
