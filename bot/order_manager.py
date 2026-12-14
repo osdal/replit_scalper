@@ -81,6 +81,26 @@ BALANCE_CACHE_TTL_SEC = 10.0
 POSITION_CACHE_TTL_SEC = float(os.getenv("POSITION_CACHE_TTL_SEC", "20"))
 
 
+def _env_flag(name: str, default: str = "true") -> bool:
+    return (os.getenv(name) or default).strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+# Пред-проверка свободной маржи перед market-ордером reverse-ноги (ZEC #67693:
+# 17 отказов -2019 за 58с, нога так и не открылась). Если свободной маржи в
+# availableBalance не хватает на расчётный объём ноги — ордер не отправляем,
+# а caller закрывает цикл по рынку (last_reverse_skip_reason="margin").
+REVERSE_MARGIN_PRECHECK = _env_flag("REVERSE_MARGIN_PRECHECK", "true")
+# Запас сверх расчётной маржи (комиссии/проскальзывание/округление вверх).
+try:
+    REVERSE_MARGIN_PRECHECK_BUFFER_PCT = float(
+        os.getenv("REVERSE_MARGIN_PRECHECK_BUFFER_PCT", "3") or "3"
+    )
+except (TypeError, ValueError):
+    REVERSE_MARGIN_PRECHECK_BUFFER_PCT = 3.0
+
+
 def _direction_to_side(direction: str) -> str:
     return SIDE_BUY if direction == "LONG" else SIDE_SELL
 
@@ -233,8 +253,14 @@ class OrderManager:
         # TAKE_PROFIT_MARKET closePosition (fallback при -2022 от биржи).
         self.exchange_tp_conditional: bool = False
         # Причина, по которой реверс сознательно не открыт в прошлой попытке
-        # ("dust" — хедж ниже MIN_NOTIONAL). main.py не делает retry в этом случае.
+        # ("dust" — хедж ниже MIN_NOTIONAL, "margin" — не хватило свободной
+        # маржи, "rate_limit" — бан/лимит Binance). main.py не ретраит dust и
+        # margin, а rate_limit откладывает решение до снятия бана.
         self.last_reverse_skip_reason: Optional[str] = None
+        # Код/текст последней НЕУДАЧИ _place_exchange_backstop (None — успех или
+        # штатный пропуск). main.py по нему закрывает ногу рынком, если биржа
+        # отклонила возврат backstop (-2021 и т.п.) — без стопа ногу не оставляем.
+        self.last_backstop_error: Optional[str] = None
         # Монотонное время последнего предупреждения о пылевом остатке
         # (лог не чаще раза в 30 минут — ордеров на пыль не ставим).
         self._dust_log_ts: float = 0.0
@@ -747,6 +773,9 @@ class OrderManager:
         Если задан exact_trigger > 0 — ставится ровно по нему (без ±pct).
         Возвращает algoId или None. Никогда не бросает исключение.
         """
+        # Сбрасываем прошлую ошибку: None в конце = «стоп на бирже есть или
+        # backstop штатно выключен», и caller не должен закрывать ногу рынком.
+        self.last_backstop_error = None
         if not getattr(self.cfg, "exchange_sl_backstop_enabled", True):
             self.log.debug("[BACKSTOP] Exchange backstop disabled — skipping")
             return None
@@ -845,6 +874,7 @@ class OrderManager:
                     except (TypeError, ValueError):
                         algo_id = None
             if algo_id is None:
+                self.last_backstop_error = "no_algo_id"
                 self.log.error(f"[BACKSTOP] No algoId in response: {resp}")
                 return None
             self.backstop_algo_id = algo_id
@@ -856,7 +886,17 @@ class OrderManager:
             )
             return algo_id
         except Exception as e:
-            self.log.error(f"[BACKSTOP] Failed to place exchange stop: {e}", exc_info=True)
+            code = getattr(e, "code", None)
+            self.last_backstop_error = (
+                str(code) if code is not None
+                else f"{type(e).__name__}: {e}"
+            )
+            self.log.error(
+                f"[BACKSTOP] Failed to place exchange stop | "
+                f"code={self.last_backstop_error} direction={direction} "
+                f"sl={sl_price}: {e}",
+                exc_info=True,
+            )
             return None
 
     async def _has_close_position_order(self, side: str) -> bool:
@@ -1874,6 +1914,39 @@ class OrderManager:
         # ордер — шлём несколькими частями суммарно на весь объём.
         side = _direction_to_side("LONG" if signed_qty > 0 else "SHORT")
         entry_price = P
+
+        # Пред-проверка свободной маржи (ZEC #67693). Без неё нога с расчётной
+        # маржой $24 при free=$15 уходила на биржу и получала -2019 17 раз за
+        # минуту: ни нога не открывалась, ни рейт-лимит не экономился, а цикл
+        # потом закрывался по cum-loss cap. Если маржи заведомо не хватает —
+        # ордер не отправляем, caller закрывает цикл рынком без ретраев.
+        if mode == "live" and REVERSE_MARGIN_PRECHECK:
+            try:
+                _lev = float(getattr(self.cfg, "leverage", 0) or 0)
+                if _lev <= 0:
+                    _lev = 1.0
+                _free = float(await self.get_free_balance(mode))
+                _need = qty * P / _lev
+                _need *= 1.0 + max(0.0, REVERSE_MARGIN_PRECHECK_BUFFER_PCT) / 100.0
+                # free == 0 трактуем как «неизвестно» (сбой balance API) и не
+                # блокируем ногу: если маржи правда нет — биржа ответит -2019,
+                # и caller всё равно закроет цикл без ретраев.
+                if _need > 0 and 0 < _free < _need:
+                    self.log.error(
+                        f"[REVERSE] margin precheck failed — leg not sent | "
+                        f"step={step} {new_dir} qty={qty} price={P} "
+                        f"leverage={_lev:g} need≈${_need:.2f} free=${_free:.2f}"
+                    )
+                    _audit(
+                        "reverse_margin_precheck", symbol=self.cfg.symbol,
+                        step=step, qty=qty, need=round(_need, 4),
+                        free=round(_free, 4), leverage=_lev,
+                    )
+                    self.last_reverse_skip_reason = "margin"
+                    return None
+            except Exception as e:
+                self.log.warning(f"[REVERSE] margin precheck skipped: {e}")
+
         if mode == "live":
             try:
                 await self._set_leverage()
@@ -1891,6 +1964,20 @@ class OrderManager:
                         f"filled={filled} chunks={chunks} vwap={vwap:.8f}"
                     )
             except Exception as e:
+                # -2019 «Margin is insufficient»: повторять бессмысленно — та же
+                # свободная маржа не появится. Caller (main.py) закроет цикл
+                # рынком, а не будет ретраить шаг на следующем тике.
+                if getattr(e, "code", None) == -2019:
+                    self.log.error(
+                        f"[REVERSE] chain market order rejected -2019 "
+                        f"(insufficient margin) | side={side} qty={qty} — no retry"
+                    )
+                    self.last_reverse_skip_reason = "margin"
+                    _audit(
+                        "reverse_margin_2019", symbol=self.cfg.symbol,
+                        step=step, side=side, qty=qty,
+                    )
+                    return None
                 self.log.error(
                     f"[REVERSE] chain market order failed | side={side} qty={qty}: {e}",
                     exc_info=True,

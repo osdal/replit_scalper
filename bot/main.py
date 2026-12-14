@@ -3468,7 +3468,15 @@ async def _run_live_or_paper(
                             _fail[0] += 1
                             _REVERSE_CHAIN_FAILS[cfg.symbol] = _fail
                             _fails, _first_ts = _fail
-                            _persistent = (
+                            # margin: свободная маржа не появится от повторов —
+                            # не ждём серию отказов (ZEC #67693: 17 x -2019 за
+                            # минуту), сразу закрываем цикл рынком.
+                            _margin_skip = (
+                                getattr(order_mgr, "last_reverse_skip_reason", None)
+                                == "margin"
+                            )
+                            _backstop_failed = False
+                            _persistent = _margin_skip or (
                                 _fails >= REVERSE_CHAIN_MAX_ATTEMPTS
                                 and (_now - _first_ts) >= REVERSE_CHAIN_FAIL_WINDOW_SEC
                             )
@@ -3508,18 +3516,43 @@ async def _run_live_or_paper(
                                             tracker._save_state()
                                     except Exception as e:
                                         log.warning(f"[REVERSE] re-place backstop after failed reverse: {e}")
-                                return
+                                    # Биржа отклонила возврат backstop (в live это
+                                    # -2021 «Order would immediately trigger»).
+                                    # Оставлять ногу без биржевого стопа нельзя —
+                                    # как в ZEC #67693, когда после снятия стопа
+                                    # новый не встал. Закрываем цикл рынком.
+                                    _bs_err = getattr(order_mgr, "last_backstop_error", None)
+                                    if order_mgr.backstop_algo_id is None and _bs_err:
+                                        log.error(
+                                            f"[REVERSE] backstop re-place failed ({_bs_err}) — "
+                                            f"leg would be left without exchange stop; "
+                                            f"force-closing {pos.direction} by market"
+                                        )
+                                        _backstop_failed = True
+                                        _persistent = True
+                                if not _persistent:
+                                    return
                             # Reverse стабильно не открывается (напр. -2027 max position
-                            # at leverage) — прекращаем ретраить каждый тик и
+                            # at leverage), не хватает маржи или биржа не даёт
+                            # поставить backstop — прекращаем ретраить каждый тик и
                             # принудительно закрываем цикл.
+                            _why = (
+                                "insufficient margin (no retry)" if _margin_skip
+                                else "backstop unavailable" if _backstop_failed
+                                else f"{_fails}x over {int(_now - _first_ts)}s"
+                            )
+                            _evt = (
+                                "REVERSE_CHAIN_NO_MARGIN" if _margin_skip
+                                else "REVERSE_BACKSTOP_FAILED" if _backstop_failed
+                                else "REVERSE_CHAIN_RETRY_EXHAUSTED"
+                            )
                             log.error(
-                                f"[REVERSE] chain open failed {_fails}x over "
-                                f"{int(_now - _first_ts)}s (step={chain_step} "
+                                f"[REVERSE] chain open failed ({_why}; step={chain_step} "
                                 f"N={N}) — force-closing to stop retry loop"
                             )
                             events.warning(
-                                f"REVERSE_CHAIN_RETRY_EXHAUSTED | step={chain_step} "
-                                f"N={N} attempts={_fails} — force-closing"
+                                f"{_evt} | step={chain_step} N={N} reason={_why} "
+                                f"attempts={_fails} — force-closing"
                             )
                             _REVERSE_CHAIN_FAILS.pop(cfg.symbol, None)
                             cap_reached = True
@@ -3683,6 +3716,15 @@ async def _run_live_or_paper(
                             "residual queued for cleanup (no retry)"
                         )
                         break
+                    if getattr(order_mgr, "last_reverse_skip_reason", None) == "margin":
+                        # Свободной маржи нет: повторы её не создадут (ZEC #67693).
+                        # Выходим из цикла — ниже цикл закроется рынком
+                        # (chain_failed), без ожидания 5s x 4.
+                        log.error(
+                            "[REVERSE] insufficient free margin — reversing is "
+                            "impossible, no retry; closing cycle by market"
+                        )
+                        break
                     if _attempt < 5:
                         log.warning(
                             f"[REVERSE] 1st-leg reverse not opened — retry {_attempt}/5 in 5s"
@@ -3775,6 +3817,36 @@ async def _run_live_or_paper(
                     await order_mgr.cancel_all_tp_sl(orig_direction, mode=pos_mode)
                 except Exception as e:
                     log.debug(f"[REVERSE] cancel original orders failed: {e}")
+                # Реверс не открылся и на бирже ничего не закрыл: защита (TP +
+                # backstop) уже снята выше, поэтому оставлять позицию «голой»
+                # нельзя. Закрываем её рынком ДО финализации строки, иначе в БД
+                # цикл закрыт, а на бирже висит открытая нога без стопа.
+                if is_live_close:
+                    _real_left = -1.0
+                    try:
+                        order_mgr._invalidate_position_cache()
+                        _real_left = await order_mgr._get_real_position_qty(orig_direction)
+                    except Exception as e:
+                        log.warning(f"[REVERSE] flat check before failed-reverse close: {e}")
+                    if _real_left > DUST_QTY:
+                        try:
+                            closed = await order_mgr.close_position_market(
+                                orig_direction, mode=pos_mode
+                            )
+                            if not closed:
+                                closed = await order_mgr.close_dust(
+                                    orig_direction, mode=pos_mode
+                                )
+                            log.warning(
+                                f"[REVERSE] reverse not opened — position closed by "
+                                f"market | dir={orig_direction} qty={_real_left:.6f} "
+                                f"closed={closed}"
+                            )
+                        except Exception as e:
+                            log.error(
+                                f"[REVERSE] market close after failed reverse failed | "
+                                f"dir={orig_direction} qty={_real_left:.6f}: {e}"
+                            )
                 pnl = await tracker.apply_hit_async(
                     "SL", current_price, candle_time_ms, closed_by="chain_failed"
                 )
