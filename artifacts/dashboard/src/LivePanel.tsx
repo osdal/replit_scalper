@@ -151,10 +151,16 @@ function ScaleVolumeModal({
   const amountValid = Number.isFinite(amountNum) && amountNum > 0;
   const isReduce = mode === "reduce";
   const symbol = bot.symbol;
+  // Команду объёма исполняет процесс бота через data/scale_cmd. Если бот
+  // остановлен, отвечать некому и сервис висит до таймаута (30 с) — на фронте
+  // отказываем сразу, чтобы не показывать «бот не ответил».
+  const botStopped = bot.is_running === false;
+  const stoppedMsg = "Бот остановлен — команду объёма некому исполнить. Запустите бота и повторите.";
 
   const resetCalc = () => { setPreview(null); setDone(null); setError(null); };
 
   async function handlePreview() {
+    if (botStopped) { setError(stoppedMsg); return; }
     if (!amountValid) { setError("Введите сумму больше 0"); return; }
     setBusy("preview"); setError(null); setPreview(null); setDone(null);
     try {
@@ -171,6 +177,7 @@ function ScaleVolumeModal({
   }
 
   async function handleExecute() {
+    if (botStopped) { setError(stoppedMsg); return; }
     if (!preview || !amountValid) return;
     setBusy("execute"); setError(null);
     try {
@@ -255,6 +262,11 @@ function ScaleVolumeModal({
               Сначала «Пересчитать» — увидите новые SL/TP и расстояние до цены. Кнопка отправки появится только после расчёта.
               {isReduce && " Остаток позиции должен остаться больше 0."}
             </p>
+            {botStopped && (
+              <div className="rounded-md border border-amber-700/50 bg-amber-900/20 px-3 py-2 text-xs text-amber-200">
+                {stoppedMsg}
+              </div>
+            )}
           </div>
 
           {plan && before && (
@@ -623,7 +635,14 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
           const pctVal = pcts[b.symbol] ?? String(b.position_size_pct ?? 1);
           const expVal = expiredMins[b.symbol] ?? String(b.expired_after_minutes ?? 120);
           const slotVal = slotRelease[b.symbol] ?? String(b.slot_release_minutes ?? 360);
-          return (
+                    // Реальная стоимость позиции на бирже (цена × объем), не плановая настройка margins.
+          const pos = b.position;
+          const realPosUsd = pos && Number(pos.total_qty) > 0
+            ? Number(pos.total_qty) * Number(b.current_price ?? pos.entry_price ?? 0)
+            : 0;
+
+
+return (
             <div key={b.symbol} className="rounded-lg border border-zinc-800 bg-zinc-900 p-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -709,13 +728,17 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
               </div>
 
               <div className="mt-3 grid grid-cols-2 gap-2">
+                <div className="flex items-end gap-2">
+                  <span className="text-xs text-zinc-400">Реальный размер:</span>
+                  <span className="font-mono text-sm text-emerald-400">${realPosUsd.toFixed(2)}</span>
+                </div>
                 <NumField
-                  label="Маржа, $"
+                  label="Плановая маржа, $"
                   value={sizeVal}
                   onChange={(v) => setSizes((s) => ({ ...s, [b.symbol]: v }))}
                   onSet={() => void run(`size-${b.symbol}`, () => updateConfig(b.symbol, { position_size_usd: Number(sizeVal) || 0 }), () => clearDraft(setSizes, b.symbol))}
                   disabled={busy !== null}
-                  title="Маржа в USD на одну новую позицию. Позиция = маржа × плечо. 0 = использовать % от свободного депозита."
+                  title="Плановая маржа на одну новую позицию. Позиция = маржа д плечо. 0 = использовать % от свободного депозита."
                 />
                 <NumField
                   label="Маржа от своб. депозита, %"
@@ -774,7 +797,7 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
               <th className="pr-3">relay-only</th>
               <th className="pr-3">trade_mode</th>
               <th className="pr-3" title="chain_mode: fee_addon_x2 — удвоение позиции на каждом шаге реверс-цепочки">2x</th>
-              <th className="pr-3">margin_usd (позиция = ×плечо)</th>
+              <th className="pr-3">margin_usd (позиция = ×плечо)</th><th className="pr-3">pos_usd (реал)</th>
               <th className="pr-3">free % (маржа от своб. депозита)</th>
               <th className="pr-3">протухание, мин</th>
               <th className="pr-3" title="Через сколько минут позиция перестаёт занимать слот max_positions (не закрывается)">слот, мин</th>
@@ -787,7 +810,13 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
               const armed = Boolean(Number(b.armed ?? 0));
               const sizeVal = sizes[b.symbol] ?? String(b.position_size_usd ?? 0);
               const pctVal = pcts[b.symbol] ?? String(b.position_size_pct ?? 1);
-              return (
+                            const pos = b.position;
+              const realPosUsd = pos && Number(pos.total_qty) > 0
+                ? Number(pos.total_qty) * Number(b.current_price ?? pos.entry_price ?? 0)
+                : 0;
+
+
+return (
                 <tr key={b.symbol} className="border-t border-zinc-800">
                   <td className="sticky left-0 z-10 bg-red-950 pr-3 pl-2 font-mono">{b.symbol}</td>
                   <td className="pr-3">{b.is_running ? "yes" : "—"}</td>
@@ -854,6 +883,9 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
                     >
                       set
                     </button>
+                  </td>
+                  <td className="pr-3 text-xs font-mono text-zinc-400">
+                    ${realPosUsd.toFixed(2)}
                   </td>
                   <td className="pr-3">
                     <input
