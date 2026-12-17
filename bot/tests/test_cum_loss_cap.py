@@ -86,8 +86,9 @@ def make_cap(**kw):
 # Пример пользователя: депозит $40, 5% = $2.00
 #   ноги: -0.1, -0.3, -1.0 (realized = -1.4), 4-я нога плавает до -0.6 → cap
 # --------------------------------------------------------------------------
-def test_user_example_triggers_exactly_at_5pct(log):
-    cap, _ = make_cap()
+def test_user_example_fixed_mode_triggers_at_5pct_of_start(log):
+    """fixed-режим (старое поведение): база = депозит на старте цепочки ($40)."""
+    cap, _ = make_cap(ref_mode="fixed")
     # wallet после трёх закрытых ног: 40 - 0.1 - 0.3 - 1.0 = 38.6
     om = FakeOrderMgr(wallet=38.6)
     tr = FakeTracker(net_realized=-(0.1 + 0.3 + 1.0), step=3)
@@ -102,19 +103,49 @@ def test_user_example_triggers_exactly_at_5pct(log):
         assert snap.hit is expect_hit, (upnl, snap.describe())
 
 
-def test_threshold_not_shrinking_with_wallet(log):
-    """Старый баг: база = текущий баланс → порог $1.93 вместо $2.00."""
-    cap, _ = make_cap()
+def test_user_example_current_mode_uses_current_balance(log):
+    """current-режим (по умолчанию): база = ТЕКУЩИЙ баланс ($38.6), порог $1.93."""
+    cap, _ = make_cap()   # ref_mode=current по умолчанию
+    om = FakeOrderMgr(wallet=38.6)
+    tr = FakeTracker(net_realized=-(0.1 + 0.3 + 1.0), step=3)
+
+    for upnl, expect_hit in [(-0.1, False), (-0.4, False), (-0.52, False),
+                             (-0.53, True), (-0.6, True), (-0.75, True)]:
+        om.upnl = upnl
+        snap = run(cap.evaluate("XRPUSDT", om, tr, log))
+        assert snap is not None
+        assert snap.ref == pytest.approx(38.6), "база = текущий баланс, а не снимок на старте"
+        assert snap.threshold == pytest.approx(1.93)
+        assert snap.hit is expect_hit, (upnl, snap.describe())
+
+
+def test_fixed_mode_threshold_not_shrinking_with_wallet(log):
+    """fixed-режим: база заморожена на $40, поэтому порог $2.00 (не $1.93)."""
+    cap, _ = make_cap(ref_mode="fixed")
     om = FakeOrderMgr(wallet=38.6)
     tr = FakeTracker(net_realized=-1.4, step=3)
-    om.upnl = -0.55  # итого -1.95: при плавающей базе (1.93) сработало бы, при фиксированной — нет
+    om.upnl = -0.55  # итого -1.95: при плавающей базе (1.93) сработало бы
     snap = run(cap.evaluate("XRPUSDT", om, tr, log))
+    assert snap.ref == pytest.approx(40.0)
     assert snap.cum_loss == pytest.approx(1.95)
     assert not snap.hit
 
 
-def test_ref_fixed_once_per_cycle(log):
+def test_current_mode_threshold_shrinks_with_wallet(log):
+    """current-режим: база = текущий баланс $38.6 → порог $1.93, убыток 1.95 ловим."""
     cap, _ = make_cap()
+    om = FakeOrderMgr(wallet=38.6)
+    tr = FakeTracker(net_realized=-1.4, step=3)
+    om.upnl = -0.55
+    snap = run(cap.evaluate("XRPUSDT", om, tr, log))
+    assert snap.ref == pytest.approx(38.6)
+    assert snap.threshold == pytest.approx(1.93)
+    assert snap.cum_loss == pytest.approx(1.95)
+    assert snap.hit
+
+
+def test_fixed_mode_ref_fixed_once_per_cycle(log):
+    cap, _ = make_cap(ref_mode="fixed")
     om = FakeOrderMgr(wallet=39.9)
     tr = FakeTracker(net_realized=-0.1, step=1)
     s1 = run(cap.evaluate("XRPUSDT", om, tr, log))
@@ -129,6 +160,23 @@ def test_ref_fixed_once_per_cycle(log):
     om.wallet, tr.net_realized = 50.0, 0.0
     s3 = run(cap.evaluate("XRPUSDT", om, tr, log))
     assert s3.ref == pytest.approx(50.0)
+
+
+def test_current_mode_ref_follows_balance_every_call(log):
+    """current-режим: ref пересчитывается от текущего баланса на каждом вызове."""
+    cap, _ = make_cap()
+    om = FakeOrderMgr(wallet=39.9)
+    tr = FakeTracker(net_realized=-0.1, step=1)
+    assert run(cap.evaluate("XRPUSDT", om, tr, log)).ref == pytest.approx(39.9)
+    # баланс просел после реализации убытка — база и порог уменьшились
+    om.wallet, tr.net_realized, tr.position.reverse_chain_step = 38.6, -1.4, 2
+    s2 = run(cap.evaluate("XRPUSDT", om, tr, log))
+    assert s2.ref == pytest.approx(38.6)
+    assert s2.threshold == pytest.approx(38.6 * 0.05)
+    assert om.balance_calls == 2
+    # баланс вырос — база выросла
+    om.wallet = 45.0
+    assert run(cap.evaluate("XRPUSDT", om, tr, log)).ref == pytest.approx(45.0)
 
 
 def test_fixed_reference_deposit_overrides_wallet(log):

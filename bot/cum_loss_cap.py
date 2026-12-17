@@ -10,9 +10,13 @@
     4-я нога плавает на -0.6 → total = -2.0 → cap сработал.
 
 Ключевые решения:
-* Депозит фиксируется ОДИН раз на цикл (wallet на старте цикла), а не берётся
-  заново: иначе по мере реализации убытков база (текущий баланс) сжимается и
-  порог «уезжает» ($40→$38.6: лимит $1.93 вместо $2.00).
+* База порога — ТЕКУЩИЙ баланс счёта (wallet), пересчитывается на каждой
+  проверке, а не фиксируется на старте цепочки. По мере убытков база сжимается
+  вместе с реальным остатком денег: лимит в USD уменьшается пропорционально
+  тому, сколько на счёте СЕЙЧАС, а не сколько было при открытии позиции
+  (CUM_CAP_REF_MODE=current, по умолчанию).
+* Режим fixed (CUM_CAP_REF_MODE=fixed) возвращает старое поведение: депозит
+  фиксируется ОДИН раз на цикл и не пересчитывается до полного флэта.
 * Результат считается со знаком: прибыльная нога/плавающий плюс компенсируют
   убыток (как в формулировке «-0.1 -0.3 -1.0 ...»), а не обнуляются.
 * Любой сбой получения данных НЕ трактуется как «убытка нет»: проверка
@@ -88,11 +92,18 @@ class CumLossCap:
         realized_stale_max_sec: float = 900.0,
         warn_interval_sec: float = 60.0,
         usd_cap: float = 0.0,
+        ref_mode: Optional[str] = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.pct = float(pct or 0.0)
         self.usd_cap = float(usd_cap or 0.0)
         self.fixed_ref_usd = float(fixed_ref_usd or 0.0)
+        # База порога: "current" — текущий баланс на каждой проверке (по
+        # умолчанию), "fixed" — снимок на старте цепочки (старое поведение).
+        mode = (ref_mode if ref_mode is not None
+                else (os.getenv("CUM_CAP_REF_MODE") or "current"))
+        mode = str(mode).strip().lower()
+        self.ref_mode = mode if mode in ("current", "fixed") else "current"
         floor = MIN_INTERVAL_SEC if min_interval_sec is None else float(min_interval_sec)
         self.interval_sec = max(float(interval_sec), floor)
         self.realized_ttl_sec = float(realized_ttl_sec)
@@ -253,14 +264,29 @@ class CumLossCap:
                 return None
         unrealized = float(unrealized)
 
-        # --- депозит цикла (фиксируем ОДИН РАЗ на старте цепочки) ------------
-        # ref фиксируется ОДИН РАЗ при открытии ПЕРВОЙ реверс-ноги
-        # и НИКОГДА не пересчитывается до полного закрытия цепочки (reset)
-        if not self._initialized.get(symbol, False):
+        # --- база порога (депозит цикла) -----------------------------------
+        # fixed_ref_usd > 0 — жёсткое переопределение (env/тесты), не зависит
+        # от режима и не трогает баланс.
+        # "current" (по умолчанию) — берём ТЕКУЩИЙ баланс счёта на каждой
+        #   проверке: порог всегда считается от того, сколько денег на счёте
+        #   СЕЙЧАС, а не на момент открытия цепочки.
+        # "fixed" — старое поведение: снимок один раз на старте цепочки.
+        if self.fixed_ref_usd > 0:
             ref = self.fixed_ref_usd
-            if ref > 0:
-                self._ref[symbol] = ref   # иначе второй вызов упадёт с KeyError
-            else:
+            self._in_reverse_chain[symbol] = True
+        elif self.ref_mode == "current":
+            try:
+                ref = float(await order_mgr.get_balance("live", force=False))
+            except Exception as e:  # noqa: BLE001
+                self._warn(symbol, log, f"balance unavailable: {e!r}")
+                return None
+            if ref <= 0:
+                self._warn(symbol, log, f"balance invalid: {ref}")
+                return None
+            self._in_reverse_chain[symbol] = True
+        else:
+            # "fixed": снимок один раз на старте цепочки и не пересчитываем.
+            if not self._initialized.get(symbol, False):
                 ref = self._ref.get(symbol, 0.0)
                 if ref <= 0:
                     try:
@@ -276,10 +302,10 @@ class CumLossCap:
                     if ref <= 0:
                         ref = wallet
                     self._ref[symbol] = ref
-            self._initialized[symbol] = True
-            self._in_reverse_chain[symbol] = True
-        else:
-            ref = self._ref.get(symbol, 0.0) or self.fixed_ref_usd
+                self._initialized[symbol] = True
+                self._in_reverse_chain[symbol] = True
+            else:
+                ref = self._ref.get(symbol, 0.0) or self.fixed_ref_usd
 
         return CapSnapshot(
             realized_pnl=net_realized,

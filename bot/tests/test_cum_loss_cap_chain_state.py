@@ -60,7 +60,7 @@ def test_fixed_reference_deposit_survives_second_evaluate():
 
 
 def test_ref_stays_fixed_across_legs_and_resets_on_flat():
-    cap = CumLossCap(pct=5.0, interval_sec=0, min_interval_sec=0)
+    cap = CumLossCap(pct=5.0, interval_sec=0, min_interval_sec=0, ref_mode="fixed")
     tr, om = Tracker(net=-0.1), OM(wallet=39.9)
     assert run(cap.evaluate("X", om, tr, LOG)).ref == 40.0
     tr.net, tr.position.reverse_chain_step, om.wallet = -1.4, 3, 38.6
@@ -72,6 +72,18 @@ def test_ref_stays_fixed_across_legs_and_resets_on_flat():
     assert not cap.is_in_chain("X")
     tr._open, tr.net, om.wallet = True, 0.0, 50.0
     assert run(cap.evaluate("X", om, tr, LOG)).ref == 50.0   # новый цикл — новая база
+
+
+def test_current_mode_ref_tracks_balance_across_legs():
+    """current-режим: ref = текущий баланс на каждой проверке (по умолчанию)."""
+    cap = CumLossCap(pct=5.0, interval_sec=0, min_interval_sec=0)
+    tr, om = Tracker(net=-0.1), OM(wallet=39.9)
+    assert run(cap.evaluate("X", om, tr, LOG)).ref == 39.9
+    tr.net, tr.position.reverse_chain_step, om.wallet = -1.4, 3, 38.6
+    assert run(cap.evaluate("X", om, tr, LOG)).ref == 38.6   # следует за балансом вниз
+    om.wallet = 45.0
+    assert run(cap.evaluate("X", om, tr, LOG)).ref == 45.0   # и вверх
+    assert cap.is_in_chain("X")
 
 
 def test_mark_chain_ended_then_reset():
