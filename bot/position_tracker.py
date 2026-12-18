@@ -359,7 +359,9 @@ class PositionTracker:
                 "entry_price":         entry_price,
                 "qty":                 qty,
                 "new_leg":             True,  # API: закрыть текущую ногу и начать новую в trade_legs
-                "leg_pnl":             round(float(self._last_leg_pnl or 0.0), 4),
+                # Новая нога только открылась: её результат считаем с нуля,
+                # дальше sync_unrealized_pnl пишет сюда плавающий PnL.
+                "leg_pnl":             0.0,
                 "is_open":             True,
                 "status":              "open",
                 "exit_time":           None,
@@ -1854,8 +1856,16 @@ class PositionTracker:
                 # уже реализованные ноги + текущий PnL живой позиции.
                 # Дашборд показывает это в колонке Cycle — по ней и решаем,
                 # закрывать ли зависшую позицию вручную.
+                # leg_pnl открытой ноги = плавающий PnL ТЕКУЩЕЙ (последней)
+                # ноги. Может быть отрицательным — дашборд показывает знак и
+                # цвет. Раньше тут оставался профит предыдущей закрытой ноги.
                 await self.reporter.patch_trade(
-                    self._trade_id, {"pnl": total, "cycle_pnl": total}
+                    self._trade_id,
+                    {
+                        "pnl": total,
+                        "cycle_pnl": total,
+                        "leg_pnl": round(float(real_pnl or 0.0), 4),
+                    },
                 )
                 self.log.debug(
                     f"[PNL_SYNC] Updated open PnL to {total:.4f} "
