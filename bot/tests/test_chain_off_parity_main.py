@@ -172,4 +172,4 @@ def test_config_chain_off_identical_to_main():
     # tp1_close_pct НЕ принудительно 100 при off
     assert c_off["tp1_close_pct"] == 50.0
     assert chain_mode_x2(Config(**{**REQ, "chain_mode": "off"})) is False
-    assert chain_max_steps(Config(**{**REQ, "chain_mode": "off"})) == 0
+    assert chain_max_steps(Config(**{**REQ, "chain_mode": "off"})) == 3  # max_chain_legs=4

@@ -258,6 +258,59 @@ def test_realized_stale_fallback_keeps_cap_alive(log):
     assert run(cap.evaluate("X", om, tr, log)) is None
 
 
+# --------------------------------------------------------------------------
+# current-режим: fallback на последний известный баланс при сбое/0 (-429)
+# --------------------------------------------------------------------------
+def test_current_mode_uses_last_known_balance_on_failure(log):
+    cap, clk = make_cap()
+    om = FakeOrderMgr(wallet=40.0, upnl=0.0)
+    tr = FakeTracker(net_realized=-1.0)
+    s1 = run(cap.evaluate("X", om, tr, log))
+    assert s1.ref == pytest.approx(40.0)
+    # -429 / сбой: баланс недоступен — порог считается от последнего известного
+    om.balance_raises = True
+    clk.t += 5.0
+    s2 = run(cap.evaluate("X", om, tr, log))
+    assert s2 is not None
+    assert s2.ref == pytest.approx(40.0)
+    assert s2.threshold == pytest.approx(2.0)
+
+
+def test_current_mode_zero_balance_uses_last_known(log):
+    cap, clk = make_cap()
+    om = FakeOrderMgr(wallet=40.0, upnl=0.0)
+    tr = FakeTracker(net_realized=-1.0)
+    assert run(cap.evaluate("X", om, tr, log)).ref == pytest.approx(40.0)
+    om.wallet = 0.0  # биржа/кэш вернули 0 — не пропускаем проверку
+    clk.t += 5.0
+    s2 = run(cap.evaluate("X", om, tr, log))
+    assert s2 is not None and s2.ref == pytest.approx(40.0)
+
+
+def test_current_mode_last_balance_expires(log):
+    cap, clk = make_cap(balance_stale_max_sec=60.0)
+    om = FakeOrderMgr(wallet=40.0, upnl=0.0)
+    tr = FakeTracker(net_realized=-1.0)
+    assert run(cap.evaluate("X", om, tr, log)) is not None
+    om.balance_raises = True
+    clk.t += 61.0
+    assert run(cap.evaluate("X", om, tr, log)) is None
+
+
+def test_current_mode_last_balance_survives_reset(log):
+    """Последний известный баланс — свойство счёта, не цикла: после reset()
+    он ещё может спасти проверку новой цепочки при -429 (в пределах TTL)."""
+    cap, clk = make_cap()
+    om = FakeOrderMgr(wallet=40.0, upnl=0.0)
+    tr = FakeTracker(net_realized=-1.0)
+    assert run(cap.evaluate("X", om, tr, log)) is not None
+    cap.reset("X")
+    om.balance_raises = True
+    clk.t += 5.0
+    s2 = run(cap.evaluate("X", om, tr, log))
+    assert s2 is not None and s2.ref == pytest.approx(40.0)
+
+
 def test_unrealized_unavailable_returns_none(log, caplog):
     cap, _ = make_cap()
     om = FakeOrderMgr()

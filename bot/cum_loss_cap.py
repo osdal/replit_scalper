@@ -90,6 +90,7 @@ class CumLossCap:
         realized_ttl_sec: float = 30.0,
         realized_ttl_jitter: float = 0.0,
         realized_stale_max_sec: float = 900.0,
+        balance_stale_max_sec: float = 3600.0,
         warn_interval_sec: float = 60.0,
         usd_cap: float = 0.0,
         ref_mode: Optional[str] = None,
@@ -114,11 +115,18 @@ class CumLossCap:
         # Сколько секунд допустимо использовать последний известный net, когда
         # биржевые филлы недоступны (rate-limit/бан). Иначе cap молча отключится.
         self.realized_stale_max_sec = max(float(realized_stale_max_sec), 0.0)
+        # Сколько секунд допустимо использовать последний известный баланс,
+        # когда get_balance упал/вернул 0 (напр. -429 во время движения).
+        self.balance_stale_max_sec = max(float(balance_stale_max_sec), 0.0)
         self.warn_interval_sec = float(warn_interval_sec)
         self._clock = clock
         self._ref: dict[str, float] = {}           # fixed deposit per symbol (set once per chain)
         self._ts: dict[str, float] = {}
         self._realized: dict[str, tuple[int, float, float]] = {}  # step, ts, net
+        # Последний известный положительный баланс (fallback при сбое/0).
+        # Не сбрасывается в reset(): это свойство счёта, а не цикла.
+        self._last_ref: dict[str, float] = {}
+        self._last_ref_ts: dict[str, float] = {}
         self._warn_ts: dict[str, float] = {}
         self._initialized: dict[str, bool] = {}    # whether deposit was fixed for this symbol
         self._in_reverse_chain: dict[str, bool] = {}  # whether reverse chain is active
@@ -275,14 +283,32 @@ class CumLossCap:
             ref = self.fixed_ref_usd
             self._in_reverse_chain[symbol] = True
         elif self.ref_mode == "current":
+            # При сбое/0 баланса (напр. -429 gate blocked во время резкого
+            # движения) не пропускаем проверку: берём последний известный
+            # положительный баланс, если он не старше balance_stale_max_sec.
             try:
                 ref = float(await order_mgr.get_balance("live", force=False))
+                _bal_err = f"balance invalid: {ref}" if ref <= 0 else ""
             except Exception as e:  # noqa: BLE001
-                self._warn(symbol, log, f"balance unavailable: {e!r}")
-                return None
-            if ref <= 0:
-                self._warn(symbol, log, f"balance invalid: {ref}")
-                return None
+                ref = 0.0
+                _bal_err = f"balance unavailable: {e!r}"
+            if ref > 0:
+                self._last_ref[symbol] = ref
+                self._last_ref_ts[symbol] = now
+            else:
+                cached = self._last_ref.get(symbol, 0.0)
+                age = now - self._last_ref_ts.get(symbol, -1e18)
+                if cached > 0 and age <= self.balance_stale_max_sec:
+                    self._warn(
+                        symbol, log,
+                        f"{_bal_err}; using last known balance {cached:.2f} "
+                        f"(age {int(age)}s, ttl {int(self.balance_stale_max_sec)}s)",
+                        prefix="cum-loss cap balance fallback",
+                    )
+                    ref = cached
+                else:
+                    self._warn(symbol, log, _bal_err)
+                    return None
             self._in_reverse_chain[symbol] = True
         else:
             # "fixed": снимок один раз на старте цепочки и не пересчитываем.

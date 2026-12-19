@@ -145,12 +145,16 @@ _REVERSE_CUM_LOSS_INTERVAL = float(os.getenv("REVERSE_CUM_LOSS_INTERVAL_SEC") or
 # ±40% по символу (crc32) разводит обновления по времени.
 _CUM_CAP_REALIZED_TTL_SEC = float(os.getenv("CUM_CAP_REALIZED_TTL_SEC") or "60")
 _CUM_CAP_REALIZED_TTL_JITTER = float(os.getenv("CUM_CAP_REALIZED_TTL_JITTER") or "0.4")
+# Сколько секунд при сбое/0 баланса (напр. -429) cap может считать порог
+# от последнего известного баланса, а не пропускать проверку.
+_CUM_CAP_BALANCE_STALE_SEC = float(os.getenv("CUM_CAP_BALANCE_STALE_SEC") or "3600")
 _CUM_CAP = CumLossCap(
     pct=0.0,
     fixed_ref_usd=0.0,
     interval_sec=_REVERSE_CUM_LOSS_INTERVAL,
     realized_ttl_sec=_CUM_CAP_REALIZED_TTL_SEC,
     realized_ttl_jitter=_CUM_CAP_REALIZED_TTL_JITTER,
+    balance_stale_max_sec=_CUM_CAP_BALANCE_STALE_SEC,
 )
 
 
@@ -1681,8 +1685,8 @@ async def _backstop_chain_cum_cap(
 
     Та же логика, что в виртуальной SL-ветке, но `fresh=True` и уже посчитанный
     `cycle_net`: порог = ref*pct/100 (единственный лимит — глобальный
-    max_position_loss_pct из дашборда). Глубины цепочки нет: chain_max_steps
-    всегда 0 (без лимита).
+    max_position_loss_pct из дашборда). Лимит глубины (max_chain_legs)
+    проверяется отдельно в ветках SL/TP1/backstop.
     """
     try:
         _CUM_CAP.pct = _resolve_cum_loss_pct()
@@ -2950,12 +2954,12 @@ async def _run_live_or_paper(
             )
             # Если reverse-нога закрылась по TP1, но суммарный PnL цикла всё ещё
             # в минусе — открываем следующую ногу реверса вместо окончательного
-            # закрытия цикла. Глубины цепочки нет: chain_max_steps всегда 0
-            # (0 = без лимита), единственный ограничитель — max_position_loss_pct.
+            # закрытия цикла. Глубина ограничена max_chain_legs (по умолчанию 4
+            # ноги = chain_max_steps 3; < 0 = без лимита).
             if pos.is_reverse and pnl < 0:
                 chain_step = int(getattr(pos, "reverse_chain_step", 0) or 0)
                 chain_max = chain_max_steps(cfg)
-                if chain_max <= 0 or chain_step < chain_max:
+                if chain_max < 0 or chain_step < chain_max:
                     log.info(
                         f"[REVERSE] TP1 hit on reverse leg but total PnL {pnl:+.4f} < 0, "
                         f"step={chain_step} — opening next leg"
@@ -3306,21 +3310,37 @@ async def _run_live_or_paper(
                         # so the cycle effectively ends here (or retries next tick).
                         return
 
-                reverse_result = await order_mgr.open_reverse_position(
-                    original_direction=pos.direction,
-                    original_entry=cycle_entry,
-                    original_qty=abs(N),
-                    sl_price=trigger_p,
-                    mode=pos_mode,
-                    net_position=N,
-                    net_realized=NET_REALIZED,
-                    step=chain_step,
-                    unrealized=unrealized,
-                    # Если биржевой entry недоступен (exchange=unavailable, частый
-                    # случай при сбоях сети) — берём entry из трекера, иначе A=0 и
-                    # U_eff=0 → хедж сайзится крошечным и цикл не выходит в ноль.
-                    position_entry=position_entry or cycle_entry,
-                )
+                # Лимит глубины reverse-цепочки (max_chain_legs, по умолчанию 4
+                # ноги): на последней разрешённой ноге следующую не открываем —
+                # цикл принудительно закрывается рынком с меткой REVERSE_CHAIN_STOP.
+                _depth_cap_hit = chain_max >= 0 and chain_step >= chain_max
+                if _depth_cap_hit:
+                    log.info(
+                        f"[REVERSE] chain depth limit reached | symbol={cfg.symbol} "
+                        f"step={chain_step} max_steps={chain_max} "
+                        f"(max_chain_legs={chain_max + 1}) — next leg not opened"
+                    )
+                    events.info(
+                        f"REVERSE_CHAIN_STOP | step={chain_step} "
+                        f"depth limit {chain_max + 1} legs — force-closing"
+                    )
+                    reverse_result = None
+                else:
+                    reverse_result = await order_mgr.open_reverse_position(
+                        original_direction=pos.direction,
+                        original_entry=cycle_entry,
+                        original_qty=abs(N),
+                        sl_price=trigger_p,
+                        mode=pos_mode,
+                        net_position=N,
+                        net_realized=NET_REALIZED,
+                        step=chain_step,
+                        unrealized=unrealized,
+                        # Если биржевой entry недоступен (exchange=unavailable, частый
+                        # случай при сбоях сети) — берём entry из трекера, иначе A=0 и
+                        # U_eff=0 → хедж сайзится крошечным и цикл не выходит в ноль.
+                        position_entry=position_entry or cycle_entry,
+                    )
                 if reverse_result:
                     rev_entry, rev_qty, rev_tp = reverse_result
                     _REVERSE_CHAIN_FAILS.pop(cfg.symbol, None)
@@ -3437,10 +3457,12 @@ async def _run_live_or_paper(
                 else:
                     # Cap исчерпан или шаг не открылся — принудительно закрываем
                     # весь нетто. Cap → отдельная метка REVERSE_CHAIN_STOP.
-                    cap_reached = chain_max > 0 and chain_step >= chain_max
-                    # Глубины цепочки нет (chain_max_steps = 0) → cap_reached здесь
-                    # всегда False; True выставляется ниже, только если reverse
-                    # стабильно не открывается (retry exhausted).
+                    # cap_reached: достигнут лимит глубины (в т.ч. decision выше)
+                    # либо True выставляется ниже, если reverse стабильно не
+                    # открывается (retry exhausted) / margin / backstop.
+                    cap_reached = _depth_cap_hit or (
+                        chain_max >= 0 and chain_step >= chain_max
+                    )
                     closed_by = "chain_stop" if cap_reached else "market"
                     # FIX 2: не-cap означает, что reverse реально не открылся
                     # (nothing to hedge / ошибка). Если позиция ещё не во флэте —
@@ -4095,22 +4117,39 @@ async def _run_live_or_paper(
                                 # по полному окну [вход, флэт] до fallback-закрытия.
                                 #决定是否继续 цепочку: если откроем следующую ногу,
                                 # НЕ финализируем строку — она остаётся открытой для цикла.
-                                _continue_chain = bool(
+                                chain_step = int(getattr(pos, "reverse_chain_step", 0) or 0)
+                                chain_max = chain_max_steps(cfg)
+                                _can_continue_chain = bool(
                                     pos.is_reverse and closed_by == "backstop"
                                     and hit_type == "SL" and not is_rejected
                                 )
+                                _depth_cap_hit = bool(
+                                    _can_continue_chain and chain_max >= 0
+                                    and chain_step >= chain_max
+                                )
+                                _continue_chain = _can_continue_chain and not _depth_cap_hit
                                 if pos.is_reverse and not _continue_chain:
+                                    if _depth_cap_hit:
+                                        log.warning(
+                                            f"[REVERSE] backstop → chain depth limit "
+                                            f"reached (step={chain_step} "
+                                            f"max_legs={chain_max + 1}) — closing cycle"
+                                        )
+                                        events.info(
+                                            f"REVERSE_CHAIN_STOP | step={chain_step} "
+                                            f"depth limit {chain_max + 1} legs "
+                                            f"(after backstop)"
+                                        )
                                     await tracker.refinalize_cycle_after_flat(
-                                        getattr(tracker, "_last_reverse_reason", None)
+                                        "REVERSE_CHAIN_STOP" if _depth_cap_hit
+                                        else getattr(tracker, "_last_reverse_reason", None)
                                     )
                                 # ── Продолжение цепочки после backstop ──────────────
                                 # Если reverse-ногу закрыл биржевой backstop (цена
                                 # пошла против), открываем СЛЕДУЮЩУЮ ногу, как при
                                 # виртуальном SL. Раньше цикл просто обрывался.
                                 if _continue_chain:
-                                    chain_step = int(getattr(pos, "reverse_chain_step", 0) or 0)
-                                    chain_max = chain_max_steps(cfg)
-                                    if chain_max <= 0 or chain_step < chain_max:
+                                    if chain_max < 0 or chain_step < chain_max:
                                         try:
                                             cycle_net, _, _ = await tracker.cycle_realized_net()
                                             if cycle_net is None:
@@ -4122,7 +4161,7 @@ async def _run_live_or_paper(
                                             # Cumulative loss cap ПЕРЕД новой ногой:
                                             # порог = ref*max_position_loss_pct/100
                                             # (единственный лимит из дашборда).
-                                            # Глубины цепочки нет (chain_max_steps = 0).
+                                            # Лимит глубины уже проверен выше.
                                             rev = None
                                             if not await _backstop_chain_cum_cap(
                                                 cfg, order_mgr, tracker, log, cycle_net

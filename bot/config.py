@@ -104,10 +104,11 @@ class Config:
                                            # ровно в безубыток: Qh = Qo * |E - P3| / |S - P3|.
     reverse_sl_pct: float = 1.0            # Виртуальный SL обратной ноги от её входа: reverse SHORT
                                            # sl = E_rev*(1+pct/100), reverse LONG sl = E_rev*(1-pct/100).
-    # Глубина reverse-цепочки НЕ ограничена. Раньше здесь были reverse_chain_max
-    # и chain_max_depth; ограничения убраны: единственный лимит — глобальный
-    # max_position_loss_pct (cumulative loss cap). Ключи в старых config_*.yaml
-    # игнорируются.
+    # Глубина reverse-цепочки в НОГАХ, включая исходную: 4 = исходная нога +
+    # до 3 разворотов (по умолчанию), 1 = без реверсов, <= 0 = без лимита.
+    # Env MAX_CHAIN_LEGS перекрывает значение. Старые ключи reverse_chain_max и
+    # chain_max_depth из config_*.yaml игнорируются (см. max_chain_legs()).
+    max_chain_legs: int = 4
     reverse_fee_buffer_pct: float = 0.0   # Опциональная ДОП. маржа к окну безубытка сверх явных комиссий:
                                            # w = reverse_breakeven_pct + reverse_fee_buffer_pct.
                                            # Комиссии теперь учитываются явно (taker_fee_pct) в unified
@@ -394,18 +395,41 @@ def reset_chain_mode_after_cycle(cfg: "Config", config_path: str) -> bool:
     return True
 
 
-def chain_max_steps(cfg: "Config") -> int:
-    """Глубина reverse-цепочки НЕ ограничена.
+def max_chain_legs(cfg: "Config") -> int:
+    """Максимальная глубина reverse-цепочки в НОГАХ, включая исходную.
 
-    Раньше здесь был лимит шагов (reverse_chain_max / chain_max_depth). Он
-    убран: цепочка добавляет ногу, пока цикл не закроет единственный лимит —
-    глобальный max_position_loss_pct (cumulative loss cap) — либо пока нога не
-    сможет открыться (маржа/биржа) и цикл закрывается принудительно.
-
-    Возвращает 0 (в коде 0 = «без лимита»). Функция оставлена, чтобы не менять
-    все вызовы в main.py/order_manager.py.
+    4 = исходная нога + до 3 разворотов (значение по умолчанию).
+    1 = только исходная нога, реверсов нет. <= 0 = без лимита.
+    Env MAX_CHAIN_LEGS перекрывает значение конфига (невалидное — игнор).
     """
-    return 0
+    raw = (os.getenv("MAX_CHAIN_LEGS") or "").strip()
+    if raw:
+        try:
+            return int(raw)
+        except ValueError:
+            pass
+    try:
+        return int(getattr(cfg, "max_chain_legs", 4))
+    except (TypeError, ValueError):
+        return 4
+
+
+def chain_max_steps(cfg: "Config") -> int:
+    """Максимум ШАГОВ reverse-цепочки (реверсов после исходной ноги).
+
+    chain_step позиции = сколько разворотов уже сделано (исходная нога = 0).
+    Лимит в ногах max_chain_legs даёт шагов = legs - 1:
+      4 ноги -> 3 шага (открываем, пока chain_step < 3);
+      1 нога -> 0 шагов (валидный лимит: реверс не открывается никогда).
+    -1 = лимита нет (max_chain_legs <= 0). В main.py условия:
+      открыть следующую ногу: chain_max < 0 or chain_step < chain_max;
+      лимит достигнут:        chain_max >= 0 and chain_step >= chain_max.
+    Старые ключи reverse_chain_max / chain_max_depth игнорируются.
+    """
+    legs = max_chain_legs(cfg)
+    if legs <= 0:
+        return -1
+    return max(legs - 1, 0)
 
 
 def reverse_w_pct_for_step(cfg: "Config", step: int) -> float:
