@@ -48,6 +48,19 @@ def test_reopen_payload_preserves_cumulative_pnl():
     assert rep.row["is_open"] == 1 and rep.row["exit_time"] is None
 
 
+def test_reopen_payload_includes_current_leg_sl_tp():
+    import types
+    rep = Reporter()
+    t = _tracker(rep)
+    t.position = types.SimpleNamespace(sl_price=0.0165, tp1_price=0.0176, tp2_price=0.0176)
+    ok = asyncio.run(t.update_open_trade("LONG", 0.01704, 402.0))
+    assert ok is True
+    p = rep.calls[0]
+    assert p["sl_price"] == 0.0165
+    assert p["tp1_price"] == 0.0176
+    assert p["tp2_price"] == 0.0176
+
+
 def test_three_leg_chain_row_stays_open():
     rep = Reporter()
     t = _tracker(rep)

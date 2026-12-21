@@ -344,12 +344,17 @@ class PositionTracker:
 
         Используется при reverse: цикл репортится на той же строке БД, что и
         исходная нога, поэтому при развороте строка должна отражать живую ногу
-        (direction/entry_price/qty), сохраняя id, is_open и status. TP/SL
-        оставляем как есть — их перезапишет закрытие по REVERSE.
+        (direction/entry_price/qty), сохраняя id, is_open и status. SL/TP новой
+        ноги записываются из текущей позиции, иначе в дашборде на той же строке
+        остаются уровни прошлой ноги (например «шортовые» стоп/тейк для лонга).
         """
         if not self.reporter or not self._trade_id:
             return False
         try:
+            pos = getattr(self, "position", None)
+            sl_price = float(getattr(pos, "sl_price", 0.0) or 0.0) if pos else 0.0
+            tp1_price = float(getattr(pos, "tp1_price", 0.0) or 0.0) if pos else 0.0
+            tp2_price = float(getattr(pos, "tp2_price", 0.0) or 0.0) if pos else 0.0
             # TP1 reverse-ноги с отрицательным net цикла закрывает строку
             # (apply_hit_async), после чего main.py открывает СЛЕДУЮЩУЮ ногу на
             # том же trade_id. Возвращаем строку в открытое состояние; накопленные
@@ -358,6 +363,9 @@ class PositionTracker:
                 "direction":           direction,
                 "entry_price":         entry_price,
                 "qty":                 qty,
+                "sl_price":            sl_price or None,
+                "tp1_price":           tp1_price or None,
+                "tp2_price":           tp2_price or None,
                 "new_leg":             True,  # API: закрыть текущую ногу и начать новую в trade_legs
                 # Новая нога только открылась: её результат считаем с нуля,
                 # дальше sync_unrealized_pnl пишет сюда плавающий PnL.
