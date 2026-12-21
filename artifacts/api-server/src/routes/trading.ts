@@ -251,19 +251,26 @@ async function autoResetStale(control: any, timeoutMinutes: number): Promise<boo
 // ── Слоты глобального лимита позиций ──────────────────────────────────────────
 // Слот привязан к символу. Занято = символы с открытой ПРИНЯТОЙ позицией в БД
 // (status != 'rejected'; отклонённые виртуальные слот не занимают) ∪ символы с
-// живым резервом (бот уже получил разрешение, но строка в БД ещё не появилась)
-// [∪ символы с позицией на бирже при MAX_POSITIONS_EXCHANGE_CHECK=1].
+// живой позицией на бирже (включая stale-остатки, которых уже нет в БД как
+// открытые) ∪ живые резервы (бот получил разрешение, строка в БД ещё не появилась).
+// Биржевой учёт обязателен: если БД закрыла сделку, а позиция на бирже осталась,
+// она всё равно занимает слот max_positions и не даёт открыть вторую позицию.
+// own (обход лимита для reverse-ноги) определяется только открытой сделкой в БД
+// или своим резервом — позиция только на бирже own не даёт.
 // Подробности и обоснование — lib/slotReservations.ts.
 const SLOT_TTL_MS = Math.max(5, Number(process.env.SLOT_RESERVATION_TTL_SEC) || 60) * 1000;
 const slots = new SlotReservations({ ttlMs: SLOT_TTL_MS });
 
-const EXCHANGE_CHECK = ["1", "true", "yes", "on"].includes(
-  String(process.env.MAX_POSITIONS_EXCHANGE_CHECK ?? "").trim().toLowerCase(),
-);
 const EXCHANGE_CACHE_MS = 2000;
-let exchangeCache: { ts: number; symbols: string[] } | null = null;
+// Пыль ниже этого нотионала не занимает слот: её нельзя ни защитить, ни закрыть
+// обычным ордером; бот учитывает её как dust-offset при следующем входе.
+const EXCHANGE_DUST_NOTIONAL_USD = (() => {
+  const n = Number(process.env.MAX_POSITIONS_EXCHANGE_MIN_NOTIONAL_USD);
+  return Number.isFinite(n) && n >= 0 ? n : 1;
+})();
+let exchangeCache: { ts: number; symbols: string[] | null } | null = null;
 
-/** Символы с ненулевой позицией на бирже; null — не удалось получить (тогда опираемся на БД+резервы). */
+/** Символы с живой позицией на бирже; null — не удалось получить (тогда опираемся на БД+резервы). */
 async function exchangeOpenSymbols(): Promise<string[] | null> {
   if (exchangeCache && Date.now() - exchangeCache.ts < EXCHANGE_CACHE_MS) return exchangeCache.symbols;
   try {
@@ -273,6 +280,12 @@ async function exchangeOpenSymbols(): Promise<string[] | null> {
     for (const p of list) {
       const amt = Number(p?.positionAmt ?? 0) || 0;
       if (Math.abs(amt) < 1e-12) continue;
+      const price = Number(p?.markPrice ?? p?.entryPrice ?? 0) || 0;
+      const notionalRaw = Number(p?.notional);
+      const notional = Number.isFinite(notionalRaw)
+        ? Math.abs(notionalRaw)
+        : Math.abs(amt * price);
+      if (notional > 0 && notional < EXCHANGE_DUST_NOTIONAL_USD) continue;
       const sym = String(p?.symbol || "").toUpperCase();
       if (sym) symbols.add(sym);
     }
@@ -280,6 +293,9 @@ async function exchangeOpenSymbols(): Promise<string[] | null> {
     return exchangeCache.symbols;
   } catch (e) {
     console.warn("[trading] exchange position check failed, falling back to DB+reservations:", String(e));
+    // Негативный кэш на короткий TTL, чтобы серия проверок при бане/сбое не
+    // долбила биржу и не спамила лог.
+    exchangeCache = { ts: Date.now(), symbols: null };
     return null;
   }
 }
@@ -299,11 +315,17 @@ async function dbOpenSymbols(ignoreMinutes: number): Promise<string[]> {
   return rows.map((r) => String(r.symbol || "").toUpperCase()).filter(Boolean);
 }
 
-async function loadOccupiedSymbols(ignoreMinutes: number): Promise<string[]> {
-  const fromDb = await dbOpenSymbols(ignoreMinutes);
-  if (!EXCHANGE_CHECK) return fromDb;
+async function unionWithExchange(fromDb: string[]): Promise<string[]> {
   const fromExchange = await exchangeOpenSymbols();
   return fromExchange ? [...new Set([...fromDb, ...fromExchange])] : fromDb;
+}
+
+async function loadOccupiedSymbols(ignoreMinutes: number): Promise<string[]> {
+  return unionWithExchange(await dbOpenSymbols(ignoreMinutes));
+}
+
+async function loadAllOccupiedSymbols(): Promise<string[]> {
+  return unionWithExchange(await dbOpenSymbols(0));
 }
 
 // Точечная проверка «есть ли позиция по символу на бирже». Нужна только когда
@@ -411,17 +433,16 @@ router.post("/check", async (req, res) => {
       wantReserve,
       {
         max: globalCfg.max_positions_with_expired,
-        load: () => dbOpenSymbols(0),
+        load: () => loadAllOccupiedSymbols(),
       },
+      () => dbOpenSymbols(0),
     );
-    // «Протухшая» позиция (старше slot_release_minutes) исключена из
-    // occupied и потому не опознаётся как own по БД. Из-за этого следующая
-    // reverse-нога такого символа упиралась в max_positions, если слот занял
-    // свежий символ, хотя на бирже позиция ЕСТЬ — это добор, а не новый вход.
-    // Спрашиваем биржу. Для информационных запросов (reserve=false) — всегда.
-    // Для резервирования (reserve=true) — тоже, если на бирже есть живая позиция
-    // (реверс-нога в существующей цепочке не должна конкурировать за слот).
-    if (!slot.allowed && symbol && !EXCHANGE_CHECK
+    // Информационные запросы (reserve=false) от reverse-ноги/раннего входа:
+    // если на бирже есть живая позиция по символу, считаем его своим и не
+    // блокируем проверку. Новый вход (reserve=true) проверяется СТРОГО: позиция
+    // только на бирже без открытой строки в БД (stale-остаток) занимает слот,
+    // но own-обхода не даёт — иначе открывалась вторая позиция сверх лимита.
+    if (!slot.allowed && !wantReserve && symbol
         && await exchangeHasPosition(symbol)) {
       slot = { ...slot, allowed: true, own: true };
     }
@@ -642,7 +663,7 @@ router.get("/status", async (_req, res) => {
       max_positions: cfg.max_positions,
       max_positions_with_expired: cfg.max_positions_with_expired,
       max_position_loss_pct: cfg.max_position_loss_pct,
-      exchange_check: EXCHANGE_CHECK,
+      exchange_check: true,
       max_positions_ignore_after_hours: cfg.max_positions_ignore_after_hours,
       loss_streak: control.loss_streak,
       loss_streak_trigger: cfg.loss_streak_trigger,

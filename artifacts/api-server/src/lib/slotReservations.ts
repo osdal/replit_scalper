@@ -96,6 +96,10 @@ export class SlotReservations {
    * Проверить лимит и (при reserve=true) занять слот под одной блокировкой.
    * loadOccupied — свежий список символов, реально занимающих слот (БД [+ биржа]).
    * total — жёсткий лимит всех открытых, включая «протухшие» (max_positions_with_expired).
+   * loadOwn — символы, которые считаются «своими» (открытая принятая сделка в БД).
+   *   Нужен, когда loadOccupied включает позиции только с биржи: такая позиция
+   *   занимает слот, но НЕ даёт own-обхода max_positions (иначе stale-остаток
+   *   без открытой строки БД позволял открыть вторую позицию сверх лимита).
    */
   check(
     symbol: string,
@@ -103,10 +107,12 @@ export class SlotReservations {
     loadOccupied: () => Promise<Iterable<string>>,
     reserve: boolean,
     total?: SlotTotalLimit,
+    loadOwn?: () => Promise<Iterable<string>>,
   ): Promise<SlotResult> {
     return this.exclusive(async () => {
       const occupiedSet = new Set(await loadOccupied());
       const totalSet = total ? new Set(await total.load()) : null;
+      const ownSet = loadOwn ? new Set(await loadOwn()) : null;
       this.prune(occupiedSet);
       const reservedCount = this.res.size;
       const occupied = occupiedSet.size + reservedCount;
@@ -116,9 +122,14 @@ export class SlotReservations {
         : undefined;
 
       const mine = this.res.get(symbol);
-      // own — символ уже занимает позицию: обычная открытая, «протухшая» или
-      // свой резерв. Добор reverse-ноги в существующую цепочку не блокируем.
-      if (occupiedSet.has(symbol) || mine || (totalSet?.has(symbol) ?? false)) {
+      // own — символ уже имеет подтверждённую открытую сделку в БД или свой
+      // резерв. Добор reverse-ноги в существующую цепочку не блокируем.
+      // Позиция только на бирже (без открытой строки БД) в own не входит:
+      // она занимает слот, но обходить лимит новым входом по ней нельзя.
+      const isOwn = ownSet
+        ? ownSet.has(symbol)
+        : (occupiedSet.has(symbol) || (totalSet?.has(symbol) ?? false));
+      if (isOwn || mine) {
         if (mine) mine.expiresAt = this.now() + this.ttlMs; // повторный запрос — продлеваем
         return {
           allowed: true,

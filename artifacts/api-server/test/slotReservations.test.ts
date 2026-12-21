@@ -109,6 +109,35 @@ test("ошибка загрузки (БД недоступна) не ломае�
   assert.equal(ok.allowed, true);
 });
 
+test("обратная сторона: позиция только на бирже (stale без строки БД) занимает слот, но не даёт own для нового входа", async () => {
+  const slots = new SlotReservations();
+  const loadOccupied = async () => ["LSKUSDT"]; // на бирже есть, в БД открытой строки нет
+  const loadOwn = async () => [] as string[];
+  const r = await slots.check("LSKUSDT", 1, loadOccupied, true, { max: 1, load: loadOccupied }, loadOwn);
+  assert.equal(r.allowed, false);
+  assert.equal(r.own, false);
+  assert.equal(r.reason, "max_positions");
+  assert.equal(r.reservationId, null);
+});
+
+test("stale-позиция на бирже блокирует вход по другому символу при лимите 1", async () => {
+  const slots = new SlotReservations();
+  const loadOccupied = async () => ["LSKUSDT"];
+  const loadOwn = async () => [] as string[];
+  const r = await slots.check("OPUSDT", 1, loadOccupied, true, { max: 1, load: loadOccupied }, loadOwn);
+  assert.equal(r.allowed, false);
+  assert.equal(r.reason, "max_positions");
+});
+
+test("открытая сделка в БД даёт own даже когда loadOccupied включает символ с биржи", async () => {
+  const slots = new SlotReservations();
+  const loadOccupied = async () => ["OPUSDT", "LSKUSDT"];
+  const loadOwn = async () => ["LSKUSDT"]; // LSK — reverse-нога в открытую сделку цикла
+  const r = await slots.check("LSKUSDT", 1, loadOccupied, false, { max: 1, load: loadOccupied }, loadOwn);
+  assert.equal(r.allowed, true);
+  assert.equal(r.own, true);
+});
+
 test("sanitizeMaxPositions: мусор/0/NaN не отключают лимит", () => {
   assert.equal(sanitizeMaxPositions("1", 10), 1);
   assert.equal(sanitizeMaxPositions(3, 10), 3);
