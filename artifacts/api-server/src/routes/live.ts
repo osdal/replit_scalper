@@ -139,22 +139,15 @@ export async function checkDayRollover(): Promise<void> {
   console.log(
     `[live] NEW DAY ${today}: daily loss limit reset` +
     (autoStart
-      ? `, restarting ${symbols.length} bots`
+      ? `, bulk restart skipped for ${symbols.length} bots — manual: operator starts; auto: rating tick starts`
       : enabled ? " (auto-restart disabled)" : " (daily loss disabled)"),
   );
   if (!autoStart) return;
 
-  for (const symbol of symbols) {
-    try {
-      const result = await startBotProcess(symbol);
-      console.log(
-        `[live] day rollover start ${symbol}: ${result.ok ? "OK" : "FAILED"}` +
-        (result.message ? ` — ${result.message}` : ""),
-      );
-    } catch (e) {
-      console.error(`[live] day rollover start ${symbol} failed:`, String(e));
-    }
-  }
+  // Не поднимаем весь флот разом: в ручном режиме стартует только оператор,
+  // в авто — рейтинговый тик (autoModeTick) и восстановление открытых позиций.
+  // symbols оставлены в логе выше для диагностики.
+  void symbols;
 }
 
 router.get("/daily-loss", async (_req, res) => {

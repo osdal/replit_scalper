@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
-import { db, botsTable } from "@workspace/db";
+import { db, botsTable, tradesTable } from "@workspace/db";
+import { sql } from "drizzle-orm";
 import { BOT_DIR, BOT_ENV } from "../botPaths";
 import { getSymbolIndicators } from "./marketIndicators";
 import { logger } from "./logger";
@@ -21,7 +22,13 @@ import { isDailyLossTripped } from "../routes/live";
  *  • работающий бот с рейтингом <95 или без рейтинга → мягкая остановка
  *    (stop_source="auto_rating"), позиция доводится до флэта;
  *  • ручная остановка (stop_source="manual") — приоритет: авто её не отменяет;
- *  • мягко остановленный по рейтингу бот снова стартует, когда рейтинг вернулся.
+ *  • мягко остановленный по рейтингу бот снова стартует, когда рейтинг вернулся;
+ *  • при рестарте API флот не поднимается целиком: в ручном режиме стартует
+ *    только оператор, в авто — этот тик (по рейтингу), а боты с открытыми
+ *    позициями восстанавливаются по одному в приоритете, чтобы позиции не
+ *    остались без управления;
+ *  • старты за тик ограничены AUTO_MODE_MAX_STARTS_PER_TICK (по умолчанию 3)
+ *    и разносятся AUTO_MODE_START_DELAY_MS (по умолчанию 10 с).
  */
 
 export type AutoMode = "manual" | "auto";
@@ -158,7 +165,30 @@ export async function autoModeTick(): Promise<void> {
       }
     }
 
-    // 2) Авто-запуск tradable-ботов с рейтингом 95–100.
+    // 2) Восстановление ботов с ОТКРЫТОЙ позицией. После рестарта API такие
+    //    боты не должны остаться без управления, даже если рейтинг <95: это не
+    //    новый вход, а продолжение ведения уже открытой сделки. Низкий рейтинг
+    //    обработает шаг 1 на следующем тике (мягкая остановка до флэта).
+    const openRows = await db
+      .selectDistinct({ symbol: tradesTable.symbol })
+      .from(tradesTable)
+      .where(sql`is_open = 1 AND status != 'rejected'`);
+    const openSymbols = new Set(
+      openRows.map((r) => String(r.symbol || "").toUpperCase()).filter(Boolean),
+    );
+    const botBySymbol = new Map(
+      bots.map((b) => [String(b.symbol).toUpperCase(), b] as const),
+    );
+    const openRecovery = [...openSymbols]
+      .filter((symbol) => {
+        const b = botBySymbol.get(symbol);
+        return !!b && !b.is_running && !b.stop_requested
+          && b.armed === true && b.relay_only !== true
+          && b.stop_source !== "manual";
+      })
+      .sort();
+
+    // 3) Авто-запуск tradable-ботов с рейтингом 95–100.
     const toStart = candidates
       .map((b) => {
         const symbol = String(b.symbol).toUpperCase();
@@ -171,21 +201,38 @@ export async function autoModeTick(): Promise<void> {
 
     const maxStarts = intEnv("AUTO_MODE_MAX_STARTS_PER_TICK", 3, 1, 20);
     const delayMs = intEnv("AUTO_MODE_START_DELAY_MS", 10_000, 0, 120_000);
-    const batch = toStart.slice(0, maxStarts);
-    for (let i = 0; i < batch.length; i++) {
-      const { symbol, score } = batch[i];
+    // Открытые позиции приоритетнее рейтинговых стартов, общий лимит стартов
+    // за тик один — рестарт не поднимает весь флот разом.
+    const plan: { symbol: string; score: number | null; open: boolean }[] = [
+      ...openRecovery.map((symbol) => ({
+        symbol,
+        score: indicators.get(symbol)?.score ?? null,
+        open: true,
+      })),
+      ...toStart
+        .filter((x) => !openSymbols.has(x.symbol))
+        .map((x) => ({ ...x, open: false })),
+    ].slice(0, maxStarts);
+
+    for (let i = 0; i < plan.length; i++) {
+      const { symbol, score, open } = plan[i];
       try {
         const res = await startBotProcess(symbol);
         if (res.ok) {
-          actions.push(`start ${symbol} (score=${score})`);
-          logger.info({ symbol, score }, "[auto-mode] started bot: rating 95-100");
+          actions.push(`start ${symbol} (${open ? "open-position" : `score=${score}`})`);
+          logger.info(
+            { symbol, score, openPosition: open },
+            open
+              ? "[auto-mode] started bot: open position recovery"
+              : "[auto-mode] started bot: rating 95-100",
+          );
         } else {
           logger.warn({ symbol, reason: res.error ?? res.message }, "[auto-mode] start failed");
         }
       } catch (e) {
         logger.warn({ symbol, err: String(e) }, "[auto-mode] start threw");
       }
-      if (i < batch.length - 1 && delayMs > 0) {
+      if (i < plan.length - 1 && delayMs > 0) {
         await new Promise((r) => setTimeout(r, delayMs));
       }
     }

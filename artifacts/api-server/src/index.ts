@@ -31,9 +31,9 @@ import { promisify } from "util";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import { reloadConfigsFromYaml, autoRestartBots, reconcileBotRunningStates, restartDesiredBots, tryFindAllBotPids } from "./routes/bots";
+import { reloadConfigsFromYaml, reconcileBotRunningStates, restartDesiredBots, tryFindAllBotPids } from "./routes/bots";
 import { recoverStaleChains } from "./routes/recovery";
-import { autoModeTick } from "./lib/autoMode";
+import { autoModeTick, getAutoMode } from "./lib/autoMode";
 import { startGridEngine } from "./grid-engine";
 import { configPath, assertEnvMatchesExchange, BOT_DIR, lockPrefix } from "./botPaths";
 import { checkDailyLossLimit, checkDayRollover } from "./routes/live";
@@ -192,13 +192,13 @@ if (Number.isNaN(port) || port <= 0) {
 }
 
 // При старте: сброс "мёртвых" is_running -> подтягиваем конфиги из YAML ->
-// автоматически поднимаем ботов, которые были запущены (AUTO_RESTART_BOTS) ->
-// только затем слушаем порт.
+// только затем слушаем порт. Ботов на старте не поднимаем: в ручном режиме
+// запускает только оператор, в авто — рейтинговый тик (autoModeTick) и
+// восстановление открытых позиций, чтобы рестарт не поднял весь флот разом.
 let stopGridEngine: (() => void) | null = null;
 let stopBanMonitor: (() => void) | null = null;
 resetStaleRunningBots()
-  .then((stale) => reloadConfigsFromYaml().then(() => stale))
-  .then((stale) => autoRestartBots(stale))
+  .then(() => reloadConfigsFromYaml())
   .then(() => {
     app.listen(port, (err) => {
       if (err) {
@@ -224,9 +224,11 @@ resetStaleRunningBots()
       // показывал актуальный статус и давал нажать Start после падения/самостопа,
       // даже если событие exit процесса было потеряно.
       setInterval(() => { void reconcileBotRunningStates(); }, 30_000);
-      // Периодический авто-рестарт ботов, которых оператор держал запущенными
-      // (desiredRunning) и чей процесс умер — лечит падения по сети/самостопу.
-      setInterval(() => { void restartDesiredBots(); }, 30_000);
+      // Периодический авто-рестарт упавших ботов (desiredRunning) — только в
+      // авто-режиме. В ручном режиме ботов запускает только оператор.
+      setInterval(() => {
+        if (getAutoMode().mode === "auto") void restartDesiredBots();
+      }, 30_000);
       // Глобальный авто-режим (Ручной/Авто): раз в минуту сверяет рейтинги 4h
       // с флотом. В ручном режиме тик сразу выходит, ничего не делает.
       setInterval(() => { void autoModeTick(); }, 60_000);

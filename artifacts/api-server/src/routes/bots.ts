@@ -29,10 +29,9 @@ const __dirname = path.dirname(__filename);
 const router = Router();
 const botProcesses: Map<string, ChildProcess> = new Map();
 
-// Символы, которые ОПЕРАТОР хочет держать запущенными (Start / стартовый
-// авто-рестарт) — в отличие от ручного Stop/Kill. Периодический авто-рестарт
-// (restartDesiredBots) поднимает только их: падение по сети/самостопу лечится
-// автоматически, а осознанная остановка не отменяется.
+// Символы, которые ОПЕРАТОР (или авто-режим) запустил и не останавливал.
+// Периодический авто-рестарт (restartDesiredBots) поднимает только их и
+// работает лишь в авто-режиме: в ручном запускает только оператор.
 const desiredRunning = new Set<string>();
 
 /**
@@ -938,63 +937,6 @@ export async function reloadConfigsFromYaml(): Promise<void> {
         client_id: Number(owner?.id ?? 1),
         symbol, is_running: false, position: null, armed: BOT_ENV !== "live", relay_only: BOT_ENV === "live", ...values,
       });
-    }
-  }
-}
-
-/**
- * Авто-рестарт ботов, которые были помечены is_running=1, но чей процесс не
- * выжил (список собирает resetStaleRunningBots в index.ts). Вызывается один раз
- * на старте api-server, ДО app.listen. Ограничено: не более 3 попыток на символ,
- * каждая попытка логируется, функция никогда не бросает.
- * Выключается через AUTO_RESTART_BOTS=false (по умолчанию включено).
- */
-export async function autoRestartBots(symbols: string[]): Promise<void> {
-  const flag = (process.env.AUTO_RESTART_BOTS ?? "true").trim().toLowerCase();
-  if (flag === "false") {
-    if (symbols && symbols.length > 0) {
-      console.log(`[auto-restart] AUTO_RESTART_BOTS=false — пропуск ${symbols.length} бот(ов): ${symbols.join(", ")}`);
-    }
-    return;
-  }
-  if (!symbols || symbols.length === 0) return;
-
-  const MAX_ATTEMPTS = 3;
-  for (const symbol of symbols) {
-    // Не поднимаем бота, у которого взведена мягкая остановка: иначе рестарт
-    // API молча отменяет Stop и бот снова начинает торговать.
-    try {
-      const [bot] = await db.select().from(botsTable).where(eq(botsTable.symbol, symbol));
-      if (bot?.stop_requested) {
-        console.log(`[auto-restart] ${symbol}: stop_requested=1 — пропуск (мягкая остановка)`);
-        await db.update(botsTable)
-          .set({ stop_requested: false, updated_at: new Date().toISOString() })
-          .where(eq(botsTable.symbol, symbol));
-        continue;
-      }
-    } catch (e) {
-      console.warn(`[auto-restart] ${symbol}: stop_requested check failed — ${String(e)}`);
-    }
-    let started = false;
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS && !started; attempt++) {
-      try {
-        console.log(`[auto-restart] ${symbol}: attempt ${attempt}/${MAX_ATTEMPTS}`);
-        const result = await startBotProcess(symbol);
-        if (result.ok) {
-          started = true;
-          console.log(`[auto-restart] ${symbol}: started (pid=${result.pid})`);
-        } else {
-          console.warn(`[auto-restart] ${symbol}: not started — ${result.error || result.message}`);
-        }
-      } catch (e) {
-        console.warn(`[auto-restart] ${symbol}: attempt ${attempt} threw — ${String(e)}`);
-      }
-      if (!started && attempt < MAX_ATTEMPTS) {
-        await new Promise((r) => setTimeout(r, 2000));
-      }
-    }
-    if (!started) {
-      console.error(`[auto-restart] ${symbol}: gave up after ${MAX_ATTEMPTS} attempts`);
     }
   }
 }
