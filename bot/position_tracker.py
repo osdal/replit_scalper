@@ -355,6 +355,36 @@ class PositionTracker:
             sl_price = float(getattr(pos, "sl_price", 0.0) or 0.0) if pos else 0.0
             tp1_price = float(getattr(pos, "tp1_price", 0.0) or 0.0) if pos else 0.0
             tp2_price = float(getattr(pos, "tp2_price", 0.0) or 0.0) if pos else 0.0
+            # Защита от записи некорректных уровней (например, «шортовые»
+            # стоп/тейк для лонга после реверса). Если уровень не имеет смысла
+            # для направления позиции — записываем None, дашборд покажет прочерк.
+            if entry_price and entry_price > 0:
+                if direction == "LONG":
+                    if sl_price is not None and sl_price >= entry_price:
+                        self.log.warning(
+                            f"[REPORTER] drop invalid SL {sl_price} >= entry {entry_price} for LONG")
+                        sl_price = None
+                    if tp1_price is not None and tp1_price <= entry_price:
+                        self.log.warning(
+                            f"[REPORTER] drop invalid TP1 {tp1_price} <= entry {entry_price} for LONG")
+                        tp1_price = None
+                    if tp2_price is not None and tp2_price <= entry_price:
+                        self.log.warning(
+                            f"[REPORTER] drop invalid TP2 {tp2_price} <= entry {entry_price} for LONG")
+                        tp2_price = None
+                elif direction == "SHORT":
+                    if sl_price is not None and sl_price <= entry_price:
+                        self.log.warning(
+                            f"[REPORTER] drop invalid SL {sl_price} <= entry {entry_price} for SHORT")
+                        sl_price = None
+                    if tp1_price is not None and tp1_price >= entry_price:
+                        self.log.warning(
+                            f"[REPORTER] drop invalid TP1 {tp1_price} >= entry {entry_price} for SHORT")
+                        tp1_price = None
+                    if tp2_price is not None and tp2_price >= entry_price:
+                        self.log.warning(
+                            f"[REPORTER] drop invalid TP2 {tp2_price} >= entry {entry_price} for SHORT")
+                        tp2_price = None
             # TP1 reverse-ноги с отрицательным net цикла закрывает строку
             # (apply_hit_async), после чего main.py открывает СЛЕДУЮЩУЮ ногу на
             # том же trade_id. Возвращаем строку в открытое состояние; накопленные
