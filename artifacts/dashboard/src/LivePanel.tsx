@@ -57,6 +57,7 @@ type AnyBot = {
   slot_release_minutes?: number;
   position_loss_pct?: number;
   total_loss_pct?: number;
+  max_chain_legs?: number;
   position?: {
     direction: string;
     entry_price: number;
@@ -345,6 +346,7 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
   const [expiredMins, setExpiredMins] = useState<Record<string, string>>({});
   const [slotRelease, setSlotRelease] = useState<Record<string, string>>({});
   const [chainModes, setChainModes] = useState<Record<string, string>>({});
+  const [maxChainLegs, setMaxChainLegs] = useState<Record<string, string>>({});
   const [tradeModes, setTradeModes] = useState<Record<string, string>>({});
   const [loss, setLoss] = useState<Awaited<ReturnType<typeof fetchDailyLoss>> | null>(null);
   const [dd, setDd] = useState<{ drawdown_pct: number; threshold_pct: number; equity: number; reference: number; enabled: boolean } | null>(null);
@@ -446,6 +448,7 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
     const payload: Record<string, unknown> = {
       trade_mode: tradeModes[b.symbol] ?? b.trade_mode ?? "manual",
       chain_mode: chainModes[b.symbol] ?? String(b.chain_mode ?? "off"),
+      max_chain_legs: Number(maxChainLegs[b.symbol] ?? b.max_chain_legs ?? 4) || 0,
       position_size_usd: Number(sizes[b.symbol] ?? b.position_size_usd ?? 0) || 0,
       position_size_pct: Number(pcts[b.symbol] ?? b.position_size_pct ?? 1) || 0,
       expired_after_minutes: Number(expiredMins[b.symbol] ?? b.expired_after_minutes ?? 120) || 0,
@@ -458,6 +461,7 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
       clearDraft(setSlotRelease, b.symbol);
       clearDraft(setTradeModes, b.symbol);
       clearDraft(setChainModes, b.symbol);
+      clearDraft(setMaxChainLegs, b.symbol);
     });
   };
 
@@ -715,6 +719,22 @@ return (
                   <option value="off">off</option>
                   <option value="fee_addon_x2">fee_addon_x2 (2×)</option>
                 </select>
+                <select
+                  value={maxChainLegs[b.symbol] ?? String(b.max_chain_legs ?? 4)}
+                  onChange={(e) => setMaxChainLegs((s) => ({ ...s, [b.symbol]: e.target.value }))}
+                  className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs"
+                  title="max_chain_legs: макс. число ног в реверс-цепочке (включая исходную). 1 = без реверсов, <= 0 = без лимита. Применяется по кнопке Save."
+                >
+                  <option value="0">без лимита (0)</option>
+                  <option value="1">1 (без реверсов)</option>
+                  <option value="2">2</option>
+                  <option value="3">3</option>
+                  <option value="4">4 (по умолчанию)</option>
+                  <option value="5">5</option>
+                  <option value="6">6</option>
+                  <option value="8">8</option>
+                  <option value="10">10</option>
+                </select>
                 <Button
                   size="sm"
                   variant="outline"
@@ -864,6 +884,21 @@ return (
                         </select>
                       );
                     })()}
+                  </td>
+                  <td className="pr-3">
+                    <select
+                      value={maxChainLegs[b.symbol] ?? String(b.max_chain_legs ?? 4)}
+                      onChange={(e) => setMaxChainLegs((s) => ({ ...s, [b.symbol]: e.target.value }))}
+                      className="rounded border border-zinc-700 bg-zinc-900 px-1 py-1 sm:py-0.5 font-mono text-[11px]"
+                      title="max_chain_legs: макс. число ног реверс-цепочки"
+                    >
+                      <option value="0">0∞</option>
+                      <option value="1">1</option>
+                      <option value="2">2</option>
+                      <option value="3">3</option>
+                      <option value="4">4</option>
+                      <option value="5">5</option>
+                    </select>
                   </td>
                   <td className="pr-3">
                     <input

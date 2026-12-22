@@ -73,6 +73,10 @@ export const botsTable = sqliteTable("bots", {
   relay_only:         integer("relay_only", { mode: "boolean" }).notNull().default(false),
   // Режим цепочки: "off" | "fee_addon_x2" (удвоение позиции на каждом шаге реверса).
   chain_mode:         text("chain_mode").notNull().default("off"),
+  // Макс. количество ног в reverse-цепочке (включая исходную):
+  // 4 = исходная + до 3 разворотов (по умолчанию), 1 = без реверсов,
+  // <= 0 = без лимита. Настраивается из дашборда, применяется после Stop → Start.
+  max_chain_legs:     integer("max_chain_legs").notNull().default(4),
   // Runtime status
   is_running:         integer("is_running", { mode: "boolean" }).notNull().default(false),
   last_heartbeat:     text("last_heartbeat"),

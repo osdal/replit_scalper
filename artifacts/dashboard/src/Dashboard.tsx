@@ -291,6 +291,7 @@ function BotCard({ bot, onToggle, onKill, onSaveConfig, isToggling, onDelete, tr
       position_size_usd: String(bot.position_size_usd ?? 0),
       trade_mode: String(bot.trade_mode ?? "manual"),
       chain_mode: String(bot.chain_mode ?? "off"),
+      max_chain_legs: String(bot.max_chain_legs ?? 4),
     });
     setShowCfg((v) => !v);
   };
@@ -298,7 +299,7 @@ function BotCard({ bot, onToggle, onKill, onSaveConfig, isToggling, onDelete, tr
   const saveCfg = () => {
     const payload: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(cfg)) {
-      payload[k] = k === "trade_mode" || k === "chain_mode" ? v : Number(v);
+      payload[k] = k === "trade_mode" || k === "chain_mode" || k === "max_chain_legs" ? v : Number(v);
     }
     onSaveConfig(bot.symbol, payload);
   };
@@ -560,6 +561,25 @@ function BotCard({ bot, onToggle, onKill, onSaveConfig, isToggling, onDelete, tr
                 >
                   <option value="off">off</option>
                   <option value="fee_addon_x2">fee_addon_x2 (2×)</option>
+                </select>
+              </label>
+              <label className="flex flex-col gap-0.5">
+                <span className="text-zinc-400">max_chain_legs</span>
+                <select
+                  value={cfg.max_chain_legs ?? "4"}
+                  onChange={(e) => setCfg((c) => ({ ...c, max_chain_legs: e.target.value }))}
+                  className="rounded border border-zinc-700 bg-zinc-900 px-1 py-0.5 font-mono text-[11px]"
+                  title="Макс. число ног в реверс-цепочке (включая исходную): 1 = без реверсов, <= 0 = без лимита"
+                >
+                  <option value="0">0 (без лимита)</option>
+                  <option value="1">1 (без реверсов)</option>
+                  <option value="2">2</option>
+                  <option value="3">3</option>
+                  <option value="4">4 (по умолчанию)</option>
+                  <option value="5">5</option>
+                  <option value="6">6</option>
+                  <option value="8">8</option>
+                  <option value="10">10</option>
                 </select>
               </label>
             </div>
