@@ -361,6 +361,9 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
   const globalMaxChainLegsDirtyRef = useRef(false);
   const [applyingGlobalMaxChainLegs, setApplyingGlobalMaxChainLegs] = useState(false);
   const [applyingGlobalLimits, setApplyingGlobalLimits] = useState(false);
+  const [expiredAll, setExpiredAll] = useState("");
+  const [applyingExpiredAll, setApplyingExpiredAll] = useState(false);
+  const [expiredMsg, setExpiredMsg] = useState<{ text: string; ok: boolean } | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -551,6 +554,67 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
 
   const sorted = [...bots].sort((a, b) => a.symbol.localeCompare(b.symbol));
 
+  // Общее значение протухания по всем ботам (null — значения различаются).
+  // Показываем его как placeholder, чтобы не подставлять чужое число в input.
+  const commonExpiredMinutes = (() => {
+    if (bots.length === 0) return 120;
+    const first = Number(bots[0].expired_after_minutes ?? 120);
+    return bots.every(b => Number(b.expired_after_minutes ?? 120) === first) ? first : null;
+  })();
+
+  /**
+   * Массовое изменение времени протухания (expired_after_minutes) для всех
+   * ботов из мобильной LIVE-панели. На десктопе то же самое делается колонкой
+   * «протухание, мин» в таблице, поэтому здесь блок показывается только < lg.
+   */
+  const applyExpiredToAll = async () => {
+    // Если поле не тронули — применяем общее значение, показанное в placeholder.
+    const fallback = commonExpiredMinutes === null ? "" : String(commonExpiredMinutes);
+    const raw = (expiredAll.trim() || fallback).replace(",", ".");
+    const minutes = Number(raw);
+    if (!raw || !Number.isFinite(minutes) || minutes < 0 || minutes > 10080) {
+      setExpiredMsg({ text: "Укажите 0–10080 мин (0 = выкл).", ok: false });
+      return;
+    }
+    const targets = bots.map(b => b.symbol);
+    if (targets.length === 0) {
+      setExpiredMsg({ text: "Нет ботов для обновления.", ok: false });
+      return;
+    }
+    if (!confirm(
+      `Задать время протухания ${minutes} мин сразу ${targets.length} ботам?\n\n` +
+      "Позиция старше этого времени перестаёт занимать слот max_positions и " +
+      "закрывается рынком при минимальном плюсе.\n\n" +
+      "Изменение запишется в БД и в config_*.yaml и подействует в том числе на уже открытые позиции.",
+    )) return;
+
+    setApplyingExpiredAll(true);
+    setExpiredMsg(null);
+    const failed: string[] = [];
+    const CONCURRENCY = 4;
+    for (let i = 0; i < targets.length; i += CONCURRENCY) {
+      const chunk = targets.slice(i, i + CONCURRENCY);
+      await Promise.all(chunk.map(async (symbol) => {
+        try {
+          await updateConfig(symbol, { expired_after_minutes: minutes });
+        } catch {
+          failed.push(symbol);
+        }
+      }));
+    }
+    setApplyingExpiredAll(false);
+    // Сбрасываем per-bot черновики, чтобы карточки показали серверные значения.
+    setExpiredMins({});
+    setExpiredAll("");
+    setExpiredMsg({
+      text: failed.length
+        ? `Готово с ошибками: ${targets.length - failed.length} из ${targets.length}. Проблемные: ${failed.join(", ")}.`
+        : `Готово: протухание ${minutes} мин задано всем ${targets.length} ботам.`,
+      ok: failed.length === 0,
+    });
+    onChanged();
+  };
+
   return (
     <LivePanelErrorBoundary>
     <div className="space-y-4">
@@ -688,6 +752,41 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
             <span className="text-xs text-zinc-500">синхр. {fmtKyivTime(statusSyncedAt.toISOString())}</span>
           )}
           {error && <span className="text-xs text-red-400">{error}</span>}
+        </div>
+      </div>
+
+      {/* Телефон/планшет: массовое протухание. На десктопе это колонка в таблице. */}
+      <div className="rounded-md border border-zinc-800 bg-zinc-900 p-3 text-xs lg:hidden">
+        <div className="font-semibold text-zinc-300">Протухание, мин · всем ботам</div>
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <input
+            type="number"
+            inputMode="numeric"
+            step="1"
+            min="0"
+            max="10080"
+            placeholder={commonExpiredMinutes === null ? "разные" : String(commonExpiredMinutes)}
+            value={expiredAll}
+            onChange={e => { setExpiredMsg(null); setExpiredAll(e.target.value); }}
+            onKeyDown={e => { if (e.key === "Enter") void applyExpiredToAll(); }}
+            className="w-20 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-1 font-mono text-xs"
+            title="Время протухания позиции в минутах. Позиция старше этого времени перестаёт занимать слот max_positions и закрывается рынком при минимальном плюсе. 0 = выкл."
+          />
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => void applyExpiredToAll()}
+            disabled={applyingExpiredAll || busy !== null}
+            className="border-zinc-700 text-zinc-200 hover:bg-zinc-800"
+          >
+            {applyingExpiredAll ? "Working..." : "Применить всем"}
+          </Button>
+          <span className="text-zinc-500">0 = выкл.</span>
+          {expiredMsg && (
+            <span className={expiredMsg.ok ? "text-xs text-green-400" : "text-xs text-red-400"}>
+              {expiredMsg.text}
+            </span>
+          )}
         </div>
       </div>
 
