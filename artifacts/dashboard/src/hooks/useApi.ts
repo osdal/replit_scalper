@@ -146,6 +146,19 @@ export async function updateConfig(symbol: string, config: Record<string, unknow
   });
 }
 
+// Глобальный лимит ног реверс-цепочки для ВСЕХ ботов (без перезапуска).
+export async function fetchGlobalMaxChainLegs(): Promise<{ max_chain_legs: number | null }> {
+  return apiFetch(`${API}/bots/config/global/max_chain_legs`);
+}
+
+export async function updateGlobalMaxChainLegs(max_chain_legs: number | null) {
+  return apiFetch(`${API}/bots/config/global/max_chain_legs`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ max_chain_legs }),
+  });
+}
+
 export async function runBacktest(symbol: string, payload: Record<string, unknown>) {
   return apiFetch(`${API}/backtest/${symbol}`, {
     method: "POST",

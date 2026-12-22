@@ -400,14 +400,35 @@ def max_chain_legs(cfg: "Config") -> int:
 
     4 = исходная нога + до 3 разворотов (значение по умолчанию).
     1 = только исходная нога, реверсов нет. <= 0 = без лимита.
-    Env MAX_CHAIN_LEGS перекрывает значение конфига (невалидное — игнор).
+    Приоритет:
+      1. Env MAX_CHAIN_LEGS (требует перезапуска контейнера);
+      2. Глобальный файл max_chain_legs.json (меняется без перезапуска ботов);
+      3. Значение из config_<symbol>.yaml / БД (per-bot).
     """
+    # 1. Env var (highest priority, requires container restart).
     raw = (os.getenv("MAX_CHAIN_LEGS") or "").strip()
     if raw:
         try:
             return int(raw)
         except ValueError:
             pass
+
+    # 2. Глобальный override-файл: применяется ко ВСЕМ ботам сразу,
+    #    боты подхватят новое значение при следующем вызове chain_max_steps()
+    #    — без перезапуска Python-процесса.
+    global_file = os.getenv("MAX_CHAIN_LEGS_FILE", "/opt/trading-bot/data/max_chain_legs.json")
+    try:
+        if os.path.exists(global_file):
+            import json
+            with open(global_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            val = int(data.get("max_chain_legs", 0))
+            if val != 0:  # 0 = не задано, используем per-bot значение
+                return val
+    except Exception:
+        pass
+
+    # 3. Per-bot значение из конфига / БД.
     try:
         return int(getattr(cfg, "max_chain_legs", 4))
     except (TypeError, ValueError):

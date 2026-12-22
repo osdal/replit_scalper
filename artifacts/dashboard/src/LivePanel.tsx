@@ -11,6 +11,8 @@ import {
   updateConfig,
   fetchTradingStatus,
   updateGlobalLimits,
+  fetchGlobalMaxChainLegs,
+  updateGlobalMaxChainLegs,
   scalePreview,
   scaleExecute,
   scaleReducePreview,
@@ -355,6 +357,8 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
   const [globalMaxPos, setGlobalMaxPos] = useState("");
   const [globalMaxPosWithExpired, setGlobalMaxPosWithExpired] = useState("");
   const [globalPositionLossPct, setGlobalPositionLossPct] = useState("");
+  const [globalMaxChainLegs, setGlobalMaxChainLegs] = useState("");
+  const [applyingGlobalMaxChainLegs, setApplyingGlobalMaxChainLegs] = useState(false);
   const [applyingGlobalLimits, setApplyingGlobalLimits] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -376,6 +380,16 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
   const loadRelay = async () => {
     try { setRelay(await fetchRelayStats()); } catch { /* ignore */ }
   };
+  const loadGlobalMaxChainLegs = async () => {
+    try {
+      const data = await fetchGlobalMaxChainLegs();
+      const val = data?.max_chain_legs ?? null;
+      setGlobalMaxChainLegs(val == null ? "" : String(val));
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
   const loadTradingStatus = async () => {
     try {
       const status = await fetchTradingStatus();
@@ -413,7 +427,8 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
     loadDd();
     loadRelay();
     loadTradingStatus();
-    const id = setInterval(() => { loadLoss(); loadDd(); loadRelay(); loadTradingStatus(); }, 15000);
+    loadGlobalMaxChainLegs();
+    const id = setInterval(() => { loadLoss(); loadDd(); loadRelay(); loadTradingStatus(); loadGlobalMaxChainLegs(); }, 15000);
     return () => clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -463,6 +478,26 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
       clearDraft(setChainModes, b.symbol);
       clearDraft(setMaxChainLegs, b.symbol);
     });
+  };
+
+  const applyGlobalMaxChainLegs = async () => {
+    const raw = globalMaxChainLegs.trim().replace(",", ".");
+    const val = Number(raw);
+    if (!raw || !Number.isInteger(val) || val < 0) {
+      setError("max_chain_legs: целое >= 0"); return;
+    }
+    setApplyingGlobalMaxChainLegs(true); setError(null); setSavedMsg(null);
+    try {
+      const data = await updateGlobalMaxChainLegs(val);
+      setGlobalMaxChainLegs(String(data?.max_chain_legs ?? val));
+      setSavedMsg(
+        `max_chain_legs для всех ботов = ${val} (без перезапуска, подхватится при следующем шаге цепочки)`,
+      );
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setApplyingGlobalMaxChainLegs(false);
+    }
   };
 
   const applyGlobalLimits = async () => {
@@ -589,6 +624,36 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
               className="w-14 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-1 font-mono text-xs sm:py-0.5"
               title="Убыток всей позиции (сумма всех ног цикла) в % от депозита: при достижении — принудительное закрытие. 0 = выкл."
             />
+          </div>
+          <div className="flex w-full flex-wrap items-center gap-1.5 sm:w-auto">
+            <span className="text-zinc-500">Макс. ног реверса (все боты): </span>
+            <span className="font-mono font-semibold text-zinc-100">{globalMaxChainLegs || "—"}</span>
+            <select
+              value={globalMaxChainLegs}
+              onChange={e => setGlobalMaxChainLegs(e.target.value)}
+              onKeyDown={e => { if (e.key === "Enter") void applyGlobalMaxChainLegs(); }}
+              className="w-14 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-1 font-mono text-xs sm:py-0.5"
+              title="max_chain_legs для ВСЕХ ботов одновременно. Без перезапуска: подхватится при следующем вызове chain_max_steps(). 0 = без лимита."
+            >
+              <option value="0">0 (без лимита)</option>
+              <option value="1">1 (без реверсов)</option>
+              <option value="2">2</option>
+              <option value="3">3</option>
+              <option value="4">4</option>
+              <option value="5">5</option>
+              <option value="6">6</option>
+              <option value="8">8</option>
+              <option value="10">10</option>
+            </select>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => void applyGlobalMaxChainLegs()}
+              disabled={applyingGlobalMaxChainLegs || busy !== null}
+              className="border-zinc-700 text-zinc-200 hover:bg-zinc-800 h-7"
+            >
+              {applyingGlobalMaxChainLegs ? "…" : "Set all"}
+            </Button>
           </div>
         </div>
         <div className="mt-2 flex flex-wrap items-center gap-2">

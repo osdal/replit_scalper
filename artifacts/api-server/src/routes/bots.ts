@@ -337,6 +337,58 @@ router.put("/:symbol/config", async (req, res) => {
   } catch (e) { res.status(500).json({ error: String(e) }); }
 });
 
+const GLOBAL_CHAIN_LEGS_FILE = process.env.MAX_CHAIN_LEGS_FILE || "/opt/trading-bot/data/max_chain_legs.json";
+
+// GET /bots/config/global/max_chain_legs — глобальный лимит ног для всех ботов
+router.get("/config/global/max_chain_legs", async (_req, res) => {
+  try {
+    const fs = await import("fs");
+    const path = await import("path");
+    const file = path.resolve(GLOBAL_CHAIN_LEGS_FILE);
+    let value = null;
+    if (fs.existsSync(file)) {
+      const data = JSON.parse(fs.readFileSync(file, "utf-8"));
+      value = data.max_chain_legs ?? null;
+    }
+    res.json({ max_chain_legs: value });
+  } catch (e) {
+    res.status(500).json({ error: String(e) });
+  }
+});
+
+// PUT /bots/config/global/max_chain_legs — установить глобальный лимит ног для всех ботов.
+// Без перезапуска ботов: значение подхватывается при следующем вызове chain_max_steps().
+router.put("/config/global/max_chain_legs", async (req, res) => {
+  try {
+    const { max_chain_legs } = req.body;
+    if (max_chain_legs == null || max_chain_legs === "") {
+      // Сбросить глобальный override — удалить файл
+      const fs = await import("fs");
+      const path = await import("path");
+      const file = path.resolve(GLOBAL_CHAIN_LEGS_FILE);
+      if (fs.existsSync(file)) {
+        fs.unlinkSync(file);
+      }
+      return res.json({ max_chain_legs: null, cleared: true });
+    }
+    const val = Number(max_chain_legs);
+    if (!Number.isInteger(val) || val < 0) {
+      return res.status(400).json({ error: "max_chain_legs must be a non-negative integer" });
+    }
+    const fs = await import("fs");
+    const path = await import("path");
+    const file = path.resolve(GLOBAL_CHAIN_LEGS_FILE);
+    const dir = path.dirname(file);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.writeFileSync(file, JSON.stringify({ max_chain_legs: val }, null, 2), "utf-8");
+    res.json({ max_chain_legs: val });
+  } catch (e) {
+    res.status(500).json({ error: String(e) });
+  }
+});
+
 router.patch("/:symbol", async (req, res) => {
   try {
     const symbol = req.params.symbol.toUpperCase();
