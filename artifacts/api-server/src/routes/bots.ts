@@ -337,7 +337,7 @@ router.put("/:symbol/config", async (req, res) => {
   } catch (e) { res.status(500).json({ error: String(e) }); }
 });
 
-const GLOBAL_CHAIN_LEGS_FILE = process.env.MAX_CHAIN_LEGS_FILE || "/opt/trading-bot/data/max_chain_legs.json";
+const GLOBAL_CHAIN_LEGS_FILE = process.env.MAX_CHAIN_LEGS_FILE || "/app/data/max_chain_legs.json";
 
 // GET /bots/config/global/max_chain_legs — глобальный лимит ног для всех ботов
 router.get("/config/global/max_chain_legs", async (_req, res) => {

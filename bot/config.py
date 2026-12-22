@@ -416,7 +416,7 @@ def max_chain_legs(cfg: "Config") -> int:
     # 2. Глобальный override-файл: применяется ко ВСЕМ ботам сразу,
     #    боты подхватят новое значение при следующем вызове chain_max_steps()
     #    — без перезапуска Python-процесса.
-    global_file = os.getenv("MAX_CHAIN_LEGS_FILE", "/opt/trading-bot/data/max_chain_legs.json")
+    global_file = os.getenv("MAX_CHAIN_LEGS_FILE", "/app/data/max_chain_legs.json")
     try:
         if os.path.exists(global_file):
             import json
