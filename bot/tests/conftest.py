@@ -17,3 +17,10 @@ def _default_weight_source(monkeypatch):
     # shed по заголовку ломались бы от порядка импорта. Тесты, которым нужен
     # testnet-режим, выставляют переменную сами.
     monkeypatch.setenv("BINANCE_TESTNET", "false")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_max_chain_legs(monkeypatch, tmp_path):
+    """Тесты не должны зависеть от боевого global override файла в data/."""
+    monkeypatch.delenv("MAX_CHAIN_LEGS", raising=False)
+    monkeypatch.setenv("MAX_CHAIN_LEGS_FILE", str(tmp_path / "no_global_max_chain_legs.json"))

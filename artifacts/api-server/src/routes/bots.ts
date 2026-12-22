@@ -337,7 +337,12 @@ router.put("/:symbol/config", async (req, res) => {
   } catch (e) { res.status(500).json({ error: String(e) }); }
 });
 
-const GLOBAL_CHAIN_LEGS_FILE = process.env.MAX_CHAIN_LEGS_FILE || "/app/data/max_chain_legs.json";
+const BOT_ENV = (process.env.BOT_ENV || "live").trim().toLowerCase();
+const GLOBAL_CHAIN_LEGS_FILE = process.env.MAX_CHAIN_LEGS_FILE || (
+  BOT_ENV === "testnet"
+    ? "/app/data/max_chain_legs_testnet.json"
+    : "/app/data/max_chain_legs.json"
+);
 
 // GET /bots/config/global/max_chain_legs — глобальный лимит ног для всех ботов
 router.get("/config/global/max_chain_legs", async (_req, res) => {
@@ -345,10 +350,14 @@ router.get("/config/global/max_chain_legs", async (_req, res) => {
     const fs = await import("fs");
     const path = await import("path");
     const file = path.resolve(GLOBAL_CHAIN_LEGS_FILE);
-    let value = null;
+    let value: number | null = null;
     if (fs.existsSync(file)) {
-      const data = JSON.parse(fs.readFileSync(file, "utf-8"));
-      value = data.max_chain_legs ?? null;
+      try {
+        const data = JSON.parse(fs.readFileSync(file, "utf-8"));
+        value = data?.max_chain_legs ?? null;
+      } catch {
+        value = null;
+      }
     }
     res.json({ max_chain_legs: value });
   } catch (e) {
@@ -358,31 +367,34 @@ router.get("/config/global/max_chain_legs", async (_req, res) => {
 
 // PUT /bots/config/global/max_chain_legs — установить глобальный лимит ног для всех ботов.
 // Без перезапуска ботов: значение подхватывается при следующем вызове chain_max_steps().
+// 0 = без лимита; null/"" = сбросить override (вернуть per-bot значения).
 router.put("/config/global/max_chain_legs", async (req, res) => {
   try {
-    const { max_chain_legs } = req.body;
-    if (max_chain_legs == null || max_chain_legs === "") {
+    const raw = typeof req.body?.max_chain_legs === "string"
+      ? req.body.max_chain_legs.trim()
+      : req.body?.max_chain_legs;
+    const fs = await import("fs");
+    const path = await import("path");
+    const file = path.resolve(GLOBAL_CHAIN_LEGS_FILE);
+    if (raw == null || raw === "") {
       // Сбросить глобальный override — удалить файл
-      const fs = await import("fs");
-      const path = await import("path");
-      const file = path.resolve(GLOBAL_CHAIN_LEGS_FILE);
       if (fs.existsSync(file)) {
         fs.unlinkSync(file);
       }
       return res.json({ max_chain_legs: null, cleared: true });
     }
-    const val = Number(max_chain_legs);
+    const val = Number(raw);
     if (!Number.isInteger(val) || val < 0) {
-      return res.status(400).json({ error: "max_chain_legs must be a non-negative integer" });
+      return res.status(400).json({ error: "max_chain_legs must be a non-negative integer (0 = unlimited)" });
     }
-    const fs = await import("fs");
-    const path = await import("path");
-    const file = path.resolve(GLOBAL_CHAIN_LEGS_FILE);
     const dir = path.dirname(file);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
-    fs.writeFileSync(file, JSON.stringify({ max_chain_legs: val }, null, 2), "utf-8");
+    // Атомарная запись: бот никогда не прочитает недописанный JSON.
+    const tmp = `${file}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify({ max_chain_legs: val }, null, 2), "utf-8");
+    fs.renameSync(tmp, file);
     res.json({ max_chain_legs: val });
   } catch (e) {
     res.status(500).json({ error: String(e) });

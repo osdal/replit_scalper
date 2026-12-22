@@ -395,6 +395,17 @@ def reset_chain_mode_after_cycle(cfg: "Config", config_path: str) -> bool:
     return True
 
 
+def _global_chain_legs_file() -> str:
+    """Путь к файлу глобального override max_chain_legs (отдельный для live/testnet)."""
+    raw = (os.getenv("MAX_CHAIN_LEGS_FILE") or "").strip()
+    if raw:
+        return raw
+    bot_env = (os.getenv("BOT_ENV") or "").strip().lower()
+    if bot_env == "testnet":
+        return "/app/data/max_chain_legs_testnet.json"
+    return "/app/data/max_chain_legs.json"
+
+
 def max_chain_legs(cfg: "Config") -> int:
     """Максимальная глубина reverse-цепочки в НОГАХ, включая исходную.
 
@@ -415,16 +426,17 @@ def max_chain_legs(cfg: "Config") -> int:
 
     # 2. Глобальный override-файл: применяется ко ВСЕМ ботам сразу,
     #    боты подхватят новое значение при следующем вызове chain_max_steps()
-    #    — без перезапуска Python-процесса.
-    global_file = os.getenv("MAX_CHAIN_LEGS_FILE", "/app/data/max_chain_legs.json")
+    #    — без перезапуска Python-процесса. Отдельный файл для live/testnet.
+    #    ВАЖНО: 0 — валидное значение («без лимита»), отсутствие override —
+    #    это отсутствие файла (его удаляет API при сбросе).
+    global_file = _global_chain_legs_file()
     try:
         if os.path.exists(global_file):
             import json
             with open(global_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            val = int(data.get("max_chain_legs", 0))
-            if val != 0:  # 0 = не задано, используем per-bot значение
-                return val
+            if isinstance(data, dict) and data.get("max_chain_legs") is not None:
+                return int(data["max_chain_legs"])
     except Exception:
         pass
 

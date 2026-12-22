@@ -358,6 +358,7 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
   const [globalMaxPosWithExpired, setGlobalMaxPosWithExpired] = useState("");
   const [globalPositionLossPct, setGlobalPositionLossPct] = useState("");
   const [globalMaxChainLegs, setGlobalMaxChainLegs] = useState("");
+  const globalMaxChainLegsDirtyRef = useRef(false);
   const [applyingGlobalMaxChainLegs, setApplyingGlobalMaxChainLegs] = useState(false);
   const [applyingGlobalLimits, setApplyingGlobalLimits] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
@@ -381,6 +382,8 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
     try { setRelay(await fetchRelayStats()); } catch { /* ignore */ }
   };
   const loadGlobalMaxChainLegs = async () => {
+    // Не затираем выбор пользователя фоновым опросом, пока он не нажал Set all.
+    if (globalMaxChainLegsDirtyRef.current) return;
     try {
       const data = await fetchGlobalMaxChainLegs();
       const val = data?.max_chain_legs ?? null;
@@ -482,16 +485,23 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
 
   const applyGlobalMaxChainLegs = async () => {
     const raw = globalMaxChainLegs.trim().replace(",", ".");
-    const val = Number(raw);
-    if (!raw || !Number.isInteger(val) || val < 0) {
-      setError("max_chain_legs: целое >= 0"); return;
+    let val: number | null = null;
+    if (raw !== "") {
+      val = Number(raw);
+      if (!Number.isInteger(val) || val < 0) {
+        setError("max_chain_legs: целое >= 0 (пусто = по настройкам ботов)"); return;
+      }
     }
     setApplyingGlobalMaxChainLegs(true); setError(null); setSavedMsg(null);
     try {
       const data = await updateGlobalMaxChainLegs(val);
-      setGlobalMaxChainLegs(String(data?.max_chain_legs ?? val));
+      globalMaxChainLegsDirtyRef.current = false;
+      const saved = data?.max_chain_legs ?? null;
+      setGlobalMaxChainLegs(saved == null ? "" : String(saved));
       setSavedMsg(
-        `max_chain_legs для всех ботов = ${val} (без перезапуска, подхватится при следующем шаге цепочки)`,
+        saved == null
+          ? "Глобальный лимит сброшен — у каждого бота своё значение max_chain_legs"
+          : `max_chain_legs для всех ботов = ${saved} (без перезапуска, подхватится при следующем шаге цепочки)`,
       );
     } catch (e) {
       setError(String(e));
@@ -627,14 +637,15 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
           </div>
           <div className="flex w-full flex-wrap items-center gap-1.5 sm:w-auto">
             <span className="text-zinc-500">Макс. ног реверса (все боты): </span>
-            <span className="font-mono font-semibold text-zinc-100">{globalMaxChainLegs || "—"}</span>
+            <span className="font-mono font-semibold text-zinc-100">{globalMaxChainLegs === "" ? "по ботам" : globalMaxChainLegs}</span>
             <select
               value={globalMaxChainLegs}
-              onChange={e => setGlobalMaxChainLegs(e.target.value)}
+              onChange={e => { globalMaxChainLegsDirtyRef.current = true; setGlobalMaxChainLegs(e.target.value); }}
               onKeyDown={e => { if (e.key === "Enter") void applyGlobalMaxChainLegs(); }}
-              className="w-14 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-1 font-mono text-xs sm:py-0.5"
-              title="max_chain_legs для ВСЕХ ботов одновременно. Без перезапуска: подхватится при следующем вызове chain_max_steps(). 0 = без лимита."
+              className="w-auto min-w-14 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-1 font-mono text-xs sm:py-0.5"
+              title="max_chain_legs для ВСЕХ ботов одновременно. Без перезапуска: подхватится при следующем вызове chain_max_steps(). 0 = без лимита. Пусто = у каждого бота своё значение."
             >
+              <option value="">— по настройкам ботов</option>
               <option value="0">0 (без лимита)</option>
               <option value="1">1 (без реверсов)</option>
               <option value="2">2</option>
