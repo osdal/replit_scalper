@@ -76,7 +76,7 @@ export async function setAutoMode(mode: FleetMode): Promise<AutoModeState> {
  * Рыночные свечи для диалога ручной сделки: Binance Futures klines +
  * Bollinger(20,2), EMA20/50, объём и ADX (сила тренда 0..100) на сервере.
  */
-export type MarketTimeframe = "5m" | "15m" | "1h" | "1d";
+export type MarketTimeframe = "5m" | "15m" | "1h" | "4h" | "1d";
 
 export interface MarketCandle {
   time: number;

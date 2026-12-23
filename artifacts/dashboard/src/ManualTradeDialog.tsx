@@ -21,7 +21,7 @@ import {
   type MarketTimeframe,
 } from "./hooks/useApi";
 
-const TIMEFRAMES: MarketTimeframe[] = ["5m", "15m", "1h", "1d"];
+const TIMEFRAMES: MarketTimeframe[] = ["5m", "15m", "1h", "4h", "1d"];
 const DEFAULT_SL_PCT = 0.5;
 const DEFAULT_TP_PCT = 1.0;
 const DEFAULT_VOLUME_USD = 100;
@@ -86,7 +86,7 @@ const PRICE_BOTTOM = 286;
 const VOL_TOP = 306;
 const VOL_BOTTOM = 378;
 
-function CandleChart({ candles }: { candles: MarketCandle[] }) {
+function CandleChart({ candles, slPrice, tpPrice }: { candles: MarketCandle[]; slPrice?: number | null; tpPrice?: number | null }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
 
@@ -102,6 +102,15 @@ function CandleChart({ candles }: { candles: MarketCandle[] }) {
       if (c.bb_upper != null && Number.isFinite(c.bb_upper)) hi = Math.max(hi, c.bb_upper);
       if (c.bb_lower != null && Number.isFinite(c.bb_lower)) lo = Math.min(lo, c.bb_lower);
       if (c.volume > maxVol) maxVol = c.volume;
+    }
+    // SL/TP из диалога должны быть видны на графике (пунктирные линии).
+    if (slPrice != null && Number.isFinite(slPrice)) {
+      lo = Math.min(lo, slPrice);
+      hi = Math.max(hi, slPrice);
+    }
+    if (tpPrice != null && Number.isFinite(tpPrice)) {
+      lo = Math.min(lo, tpPrice);
+      hi = Math.max(hi, tpPrice);
     }
     if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) {
       lo = Math.min(...visible.map((c) => c.low));
@@ -120,7 +129,7 @@ function CandleChart({ candles }: { candles: MarketCandle[] }) {
     const volMax = maxVol > 0 ? maxVol : 1;
     const vy = (vol: number) => VOL_BOTTOM - (vol / volMax) * (VOL_BOTTOM - VOL_TOP);
     return { plotL, plotR, plotW, yMin, yMax, step, x, y, vy };
-  }, [visible]);
+  }, [visible, slPrice, tpPrice]);
 
   const onMove = (e: ReactMouseEvent<SVGSVGElement>) => {
     if (!geom || !svgRef.current) return;
@@ -215,6 +224,28 @@ function CandleChart({ candles }: { candles: MarketCandle[] }) {
               </text>
             </g>
           ))}
+          {slPrice != null && slPrice >= geom.yMin && slPrice <= geom.yMax && (
+            <line
+              x1={geom.plotL}
+              x2={geom.plotR}
+              y1={geom.y(slPrice)}
+              y2={geom.y(slPrice)}
+              stroke="#f87171"
+              strokeWidth={1}
+              strokeDasharray="4 4"
+            />
+          )}
+          {tpPrice != null && tpPrice >= geom.yMin && tpPrice <= geom.yMax && (
+            <line
+              x1={geom.plotL}
+              x2={geom.plotR}
+              y1={geom.y(tpPrice)}
+              y2={geom.y(tpPrice)}
+              stroke="#34d399"
+              strokeWidth={1}
+              strokeDasharray="4 4"
+            />
+          )}
           <line x1={PAD_L} x2={VIEW_W - PAD_R} y1={VOL_TOP} y2={VOL_TOP} stroke="#27272a" />
           <text x={PAD_L - 6} y={VOL_TOP + 10} textAnchor="end" fontSize="9" fill="#71717a">
             VOL
@@ -534,7 +565,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
               Не удалось загрузить свечи: {loadError}
             </div>
           ) : (
-            <CandleChart candles={candles} />
+            <CandleChart candles={candles} slPrice={slPrice} tpPrice={tpPrice} />
           )}
 
           {indicators && (
@@ -649,6 +680,11 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                       onBlur={commitSl}
                       className="w-full rounded-md border border-red-800/70 bg-zinc-900 px-3 py-2 font-mono text-sm text-red-200 focus:border-red-500 focus:outline-none"
                     />
+                    {slPrice != null && (
+                      <div className="mt-1 text-[11px] font-mono text-red-300">
+                        {`SL $${fmtPrice(slPrice)}`}
+                      </div>
+                    )}
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-semibold text-zinc-400" htmlFor="manual-tp">
@@ -666,6 +702,11 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                       onBlur={commitTp}
                       className="w-full rounded-md border border-emerald-800/70 bg-zinc-900 px-3 py-2 font-mono text-sm text-emerald-200 focus:border-emerald-500 focus:outline-none"
                     />
+                    {tpPrice != null && (
+                      <div className="mt-1 text-[11px] font-mono text-emerald-300">
+                        {`TP $${fmtPrice(tpPrice)}`}
+                      </div>
+                    )}
                   </div>
                 </div>
 

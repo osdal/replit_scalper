@@ -4,12 +4,13 @@ import { logger } from "../lib/logger";
 
 const router = Router();
 
-export const MARKET_TIMEFRAMES = ["5m", "15m", "1h", "1d"] as const;
+export const MARKET_TIMEFRAMES = ["5m", "15m", "1h", "4h", "1d"] as const;
 
 const TIMEFRAME_LIMIT: Record<string, number> = {
   "5m": 160,
   "15m": 160,
   "1h": 160,
+  "4h": 160,
   "1d": 120,
 };
 
