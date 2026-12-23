@@ -3,6 +3,8 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  Maximize2,
+  Minimize2,
   RefreshCw,
   TrendingDown,
   TrendingUp,
@@ -86,7 +88,7 @@ const PRICE_BOTTOM = 286;
 const VOL_TOP = 306;
 const VOL_BOTTOM = 378;
 
-function CandleChart({ candles, slPrice, tpPrice }: { candles: MarketCandle[]; slPrice?: number | null; tpPrice?: number | null }) {
+function CandleChart({ candles, slPrice, tpPrice, fullscreen, onToggleFullscreen }: { candles: MarketCandle[]; slPrice?: number | null; tpPrice?: number | null; fullscreen?: boolean; onToggleFullscreen?: () => void }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
 
@@ -176,8 +178,26 @@ function CandleChart({ candles, slPrice, tpPrice }: { candles: MarketCandle[]; s
   const bodyW = Math.max(2, geom.step * 0.62);
   const active = hoverIdx != null ? visible[hoverIdx] : visible[visible.length - 1];
 
+  const wrapCls = fullscreen
+    ? "fixed inset-0 z-[70] bg-zinc-950 flex flex-col"
+    : undefined;
+  const chartBoxCls = fullscreen
+    ? "min-h-0 flex-1 overflow-hidden"
+    : "overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950";
   return (
-    <div>
+    <div className={wrapCls}>
+      {fullscreen && onToggleFullscreen && (
+        <div className="flex items-center justify-end p-2">
+          <button
+            type="button"
+            onClick={onToggleFullscreen}
+            className="rounded p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-white"
+            title="Свернуть график"
+          >
+            <Minimize2 className="h-4 w-4" />
+          </button>
+        </div>
+      )}
       <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-zinc-400">
         <span className="inline-flex items-center gap-1"><span className="inline-block h-0.5 w-4 bg-sky-400" />EMA20</span>
         <span className="inline-flex items-center gap-1"><span className="inline-block h-0.5 w-4 bg-fuchsia-400" />EMA50</span>
@@ -194,11 +214,12 @@ function CandleChart({ candles, slPrice, tpPrice }: { candles: MarketCandle[]; s
           ) : "—"}
         </span>
       </div>
-      <div className="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950">
+      <div className={chartBoxCls}>
         <svg
           ref={svgRef}
           viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
-          className="h-auto w-full touch-none select-none"
+          preserveAspectRatio={fullscreen ? "none" : "xMidYMid meet"}
+          className={fullscreen ? "h-full w-full touch-none select-none" : "h-auto w-full touch-none select-none"}
           onMouseMove={onMove}
           onMouseLeave={() => setHoverIdx(null)}
         >
@@ -338,6 +359,7 @@ interface Props {
 
 export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpened }: Props) {
   const [timeframe, setTimeframe] = useState<MarketTimeframe>("5m");
+  const [chartFullscreen, setChartFullscreen] = useState(false);
   const [data, setData] = useState<MarketCandlesResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -545,6 +567,15 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
               <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
               Обновить
             </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => setChartFullscreen((v) => !v)}
+              className="border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+              title={chartFullscreen ? "Свернуть график" : "Развернуть график на весь экран"}
+            >
+              {chartFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+            </Button>
             <div className="ml-auto flex flex-wrap items-center gap-2 text-xs">
               <span className="inline-flex items-center gap-1 text-zinc-400">
                 <Activity className="h-3.5 w-3.5" />
@@ -565,7 +596,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
               Не удалось загрузить свечи: {loadError}
             </div>
           ) : (
-            <CandleChart candles={candles} slPrice={slPrice} tpPrice={tpPrice} />
+            <CandleChart candles={candles} slPrice={slPrice} tpPrice={tpPrice} fullscreen={chartFullscreen} onToggleFullscreen={() => setChartFullscreen(false)} />
           )}
 
           {indicators && (
