@@ -24,7 +24,7 @@ import {
 const TIMEFRAMES: MarketTimeframe[] = ["5m", "15m", "1h", "4h", "1d"];
 const DEFAULT_SL_PCT = 0.5;
 const DEFAULT_TP_PCT = 1.0;
-const DEFAULT_VOLUME_USD = 100;
+const DEFAULT_VOLUME_USD = 10;
 
 function fmtPrice(n: number | null | undefined, digits?: number): string {
   if (n == null || !Number.isFinite(n)) return "—";
