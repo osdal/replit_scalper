@@ -108,6 +108,75 @@ class DbReporter:
         except Exception:
             return None
 
+    async def get_global_mode(self) -> Optional[str]:
+        """Глобальный режим флота (semi_auto | manual | auto). None при сбое."""
+        session = await self._get_session()
+        if session is None:
+            return None
+        try:
+            async with session.get(
+                f"{API_URL}/mode",
+                timeout=aiohttp.ClientTimeout(total=3),
+            ) as resp:
+                if resp.status >= 400:
+                    return None
+                data = await resp.json()
+                mode = str(data.get("mode") or "").strip().lower()
+                return mode or None
+        except Exception:
+            return None
+
+    async def claim_manual_order(self) -> Optional[dict]:
+        """Атомарно забирает одну pending-заявку ручного входа для символа."""
+        session = await self._get_session()
+        if session is None:
+            return None
+        try:
+            async with session.post(
+                f"{API_URL}/manual-orders/claim",
+                json={"symbol": self.symbol},
+                timeout=aiohttp.ClientTimeout(total=5),
+            ) as resp:
+                if resp.status >= 400:
+                    return None
+                data = await resp.json()
+                order = data.get("order")
+                return order if isinstance(order, dict) else None
+        except Exception as e:
+            self.log.debug(f"[MANUAL] claim error: {e}")
+            return None
+
+    async def ack_manual_order(
+        self,
+        order_id: int,
+        claim_token: str,
+        status: str,
+        result: Optional[dict] = None,
+        note: Optional[str] = None,
+    ) -> bool:
+        """Фиксирует итог ручной заявки (done/failed) с токеном захвата."""
+        session = await self._get_session()
+        if session is None:
+            return False
+        try:
+            async with session.post(
+                f"{API_URL}/manual-orders/{int(order_id)}/ack",
+                json={
+                    "claim_token": claim_token,
+                    "status": status,
+                    "result": _clean_nums(result) if result is not None else None,
+                    "note": note,
+                },
+                timeout=aiohttp.ClientTimeout(total=5),
+            ) as resp:
+                if resp.status >= 400:
+                    return False
+                data = await resp.json()
+                return bool(data.get("updated", True))
+        except Exception as e:
+            self.log.debug(f"[MANUAL] ack error: {e}")
+            return False
+
     # ---------------- relay signals (testnet -> live) ----------------
     async def publish_relay_signal(self, payload: dict) -> bool:
         """Публикует сигнал в live-API (env SIGNAL_RELAY_URL). Best-effort."""

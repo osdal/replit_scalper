@@ -44,10 +44,15 @@ export async function fetchBots() {
   return apiFetch(`${API}/bots`);
 }
 
-// Глобальный режим флота: "manual" | "auto". Локальный для каждого API
+// Глобальный режим флота: "semi_auto" (полуавтоматический — обычные входы
+// бота по сигналам), "manual" (ручной — только явные одноразовые заявки из
+// диалога) или "auto" (тренд-оркестратор). Локальный для каждого API
 // (LIVE и TESTNET — разные контейнеры и разные файлы состояния).
+export type FleetMode = "semi_auto" | "manual" | "auto";
+
 export interface AutoModeState {
-  mode: "manual" | "auto";
+  mode: FleetMode;
+  schema_version?: number;
   updated_at: string;
   last_tick_at?: string | null;
   last_action?: string | null;
@@ -58,13 +63,112 @@ export async function fetchAutoMode(): Promise<AutoModeState> {
   return apiFetch(`${API}/mode`);
 }
 
-export async function setAutoMode(mode: "manual" | "auto"): Promise<AutoModeState> {
+export async function setAutoMode(mode: FleetMode): Promise<AutoModeState> {
   return apiFetch(`${API}/mode`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ mode }),
     timeoutMs: ACTION_TIMEOUT_MS,
   });
+}
+
+/**
+ * Рыночные свечи для диалога ручной сделки: Binance Futures klines +
+ * Bollinger(20,2), EMA20/50, объём и ADX (сила тренда 0..100) на сервере.
+ */
+export type MarketTimeframe = "5m" | "15m" | "1h" | "1d";
+
+export interface MarketCandle {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  bb_upper: number | null;
+  bb_middle: number | null;
+  bb_lower: number | null;
+  ema20: number | null;
+  ema50: number | null;
+}
+
+export interface MarketCandlesResponse {
+  symbol: string;
+  timeframe: MarketTimeframe;
+  candles: MarketCandle[];
+  indicators: {
+    adx: number | null;
+    trend_strength: number | null;
+    bb_period: number;
+    bb_stddev: number;
+    last_close: number | null;
+    last_bb_upper: number | null;
+    last_bb_middle: number | null;
+    last_bb_lower: number | null;
+    last_ema20: number | null;
+    last_ema50: number | null;
+  };
+  updated_at: string;
+}
+
+export async function fetchMarketCandles(
+  symbol: string,
+  timeframe: MarketTimeframe,
+): Promise<MarketCandlesResponse> {
+  const qs = new URLSearchParams({ symbol, timeframe });
+  return apiFetch(`${API}/market/candles?${qs.toString()}`, { timeoutMs: ACTION_TIMEOUT_MS });
+}
+
+/** Одноразовая ручная заявка (очередь для бота, только в режиме manual). */
+export type ManualOrderSide = "LONG" | "SHORT";
+export type ManualOrderStatus = "pending" | "claimed" | "done" | "failed" | "cancelled";
+
+export interface ManualOrder {
+  id: number;
+  symbol: string;
+  side: ManualOrderSide;
+  volume_usd: number;
+  sl_pct: number;
+  tp_pct: number;
+  status: ManualOrderStatus;
+  note?: string | null;
+  result?: Record<string, unknown> | null;
+  created_at: string;
+  claimed_at?: string | null;
+  processed_at?: string | null;
+}
+
+export interface CreateManualOrderPayload {
+  symbol: string;
+  side: ManualOrderSide;
+  volume_usd: number;
+  sl_pct: number;
+  tp_pct: number;
+}
+
+export async function createManualOrder(
+  payload: CreateManualOrderPayload,
+): Promise<{ ok: boolean; order: ManualOrder }> {
+  return apiFetch(`${API}/manual-orders`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    timeoutMs: ACTION_TIMEOUT_MS,
+  });
+}
+
+export async function fetchManualOrder(id: number): Promise<{ ok: boolean; order: ManualOrder }> {
+  return apiFetch(`${API}/manual-orders/${id}`);
+}
+
+export async function fetchManualOrders(
+  symbol?: string,
+  limit = 20,
+): Promise<{ ok: boolean; orders: ManualOrder[] }> {
+  const qs = new URLSearchParams();
+  if (symbol) qs.set("symbol", symbol);
+  qs.set("limit", String(limit));
+  return apiFetch(`${API}/manual-orders?${qs.toString()}`);
 }
 
 /**

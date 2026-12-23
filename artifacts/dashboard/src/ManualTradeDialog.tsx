@@ -1,0 +1,751 @@
+import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  RefreshCw,
+  TrendingDown,
+  TrendingUp,
+  X,
+} from "lucide-react";
+import { Button } from "./components/ui/button";
+import { Badge } from "./components/ui/badge";
+import {
+  createManualOrder,
+  fetchManualOrder,
+  fetchMarketCandles,
+  type ManualOrder,
+  type ManualOrderSide,
+  type MarketCandle,
+  type MarketCandlesResponse,
+  type MarketTimeframe,
+} from "./hooks/useApi";
+
+const TIMEFRAMES: MarketTimeframe[] = ["5m", "15m", "1h", "1d"];
+const DEFAULT_SL_PCT = 0.5;
+const DEFAULT_TP_PCT = 1.0;
+const DEFAULT_VOLUME_USD = 100;
+
+function fmtPrice(n: number | null | undefined, digits?: number): string {
+  if (n == null || !Number.isFinite(n)) return "—";
+  const abs = Math.abs(n);
+  const d = digits ?? (abs >= 1000 ? 2 : abs >= 1 ? 4 : abs >= 0.01 ? 5 : 6);
+  return n.toFixed(d);
+}
+
+function fmtMoney(n: number | null | undefined, digits = 2): string {
+  if (n == null || !Number.isFinite(n)) return "—";
+  return `${n >= 0 ? "+" : ""}${n.toFixed(digits)}`;
+}
+
+function parsePositive(raw: string): number | null {
+  const n = Number(String(raw).replace(",", "."));
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function trendStrengthInfo(adx: number | null): { label: string; cls: string } {
+  if (adx == null || !Number.isFinite(adx)) {
+    return { label: "нет данных", cls: "border-zinc-700 bg-zinc-800 text-zinc-400" };
+  }
+  if (adx >= 40) {
+    return { label: "очень сильный тренд", cls: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300" };
+  }
+  if (adx >= 25) {
+    return { label: "сильный тренд", cls: "border-sky-500/40 bg-sky-500/15 text-sky-300" };
+  }
+  if (adx >= 20) {
+    return { label: "формирующийся тренд", cls: "border-amber-500/40 bg-amber-500/15 text-amber-300" };
+  }
+  return { label: "слабый тренд / флэт", cls: "border-zinc-700 bg-zinc-800 text-zinc-400" };
+}
+
+function friendlyError(e: unknown): string {
+  const raw = e instanceof Error ? e.message : String(e);
+  const idx = raw.indexOf("{");
+  if (idx >= 0) {
+    try {
+      const parsed = JSON.parse(raw.slice(idx));
+      if (parsed && typeof parsed === "object" && "error" in parsed) {
+        return String((parsed as { error?: unknown }).error ?? raw);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return raw.replace(/^API\s+\d+:\s*/i, "") || "Ошибка запроса";
+}
+
+// ── Pure-SVG candlestick chart ──────────────────────────────────────────────
+
+const VIEW_W = 920;
+const VIEW_H = 400;
+const PAD_L = 64;
+const PAD_R = 14;
+const PRICE_TOP = 16;
+const PRICE_BOTTOM = 286;
+const VOL_TOP = 306;
+const VOL_BOTTOM = 378;
+
+function CandleChart({ candles }: { candles: MarketCandle[] }) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
+
+  const visible = useMemo(() => candles.slice(-80), [candles]);
+  const geom = useMemo(() => {
+    if (visible.length === 0) return null;
+    let lo = Infinity;
+    let hi = -Infinity;
+    let maxVol = 0;
+    for (const c of visible) {
+      lo = Math.min(lo, c.low);
+      hi = Math.max(hi, c.high);
+      if (c.bb_upper != null && Number.isFinite(c.bb_upper)) hi = Math.max(hi, c.bb_upper);
+      if (c.bb_lower != null && Number.isFinite(c.bb_lower)) lo = Math.min(lo, c.bb_lower);
+      if (c.volume > maxVol) maxVol = c.volume;
+    }
+    if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) {
+      lo = Math.min(...visible.map((c) => c.low));
+      hi = Math.max(...visible.map((c) => c.high));
+    }
+    const span = hi - lo || Math.max(Math.abs(hi) * 0.01, 1e-9);
+    const yMin = lo - span * 0.04;
+    const yMax = hi + span * 0.04;
+    const plotL = PAD_L;
+    const plotR = VIEW_W - PAD_R;
+    const plotW = plotR - plotL;
+    const plotH = PRICE_BOTTOM - PRICE_TOP;
+    const step = plotW / visible.length;
+    const x = (i: number) => plotL + (i + 0.5) * step;
+    const y = (price: number) => PRICE_TOP + ((yMax - price) / (yMax - yMin)) * plotH;
+    const volMax = maxVol > 0 ? maxVol : 1;
+    const vy = (vol: number) => VOL_BOTTOM - (vol / volMax) * (VOL_BOTTOM - VOL_TOP);
+    return { plotL, plotR, plotW, yMin, yMax, step, x, y, vy };
+  }, [visible]);
+
+  const onMove = (e: ReactMouseEvent<SVGSVGElement>) => {
+    if (!geom || !svgRef.current) return;
+    const rect = svgRef.current.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const px = ((e.clientX - rect.left) / rect.width) * VIEW_W;
+    const rel = (px - PAD_L) / geom.step;
+    if (rel < 0 || rel >= visible.length) {
+      setHoverIdx(null);
+      return;
+    }
+    setHoverIdx(Math.max(0, Math.min(visible.length - 1, Math.floor(rel))));
+  };
+
+  if (!geom || visible.length === 0) {
+    return (
+      <div className="flex h-[300px] items-center justify-center rounded-lg border border-zinc-800 bg-zinc-950 text-sm text-zinc-500">
+        Нет свечей для отображения
+      </div>
+    );
+  }
+
+  const gridPrices = Array.from({ length: 5 }, (_, i) => geom.yMin + ((geom.yMax - geom.yMin) * i) / 4);
+  const bbUpper = visible
+    .map((c, i) => (c.bb_upper != null ? `${geom.x(i)},${geom.y(c.bb_upper)}` : null))
+    .filter(Boolean)
+    .join(" ");
+  const bbLower = visible
+    .map((c, i) => (c.bb_lower != null ? `${geom.x(i)},${geom.y(c.bb_lower)}` : null))
+    .filter(Boolean)
+    .join(" ");
+  const bbMiddle = visible
+    .map((c, i) => (c.bb_middle != null ? `${geom.x(i)},${geom.y(c.bb_middle)}` : null))
+    .filter(Boolean)
+    .join(" ");
+  const ema20 = visible
+    .map((c, i) => (c.ema20 != null ? `${geom.x(i)},${geom.y(c.ema20)}` : null))
+    .filter(Boolean)
+    .join(" ");
+  const ema50 = visible
+    .map((c, i) => (c.ema50 != null ? `${geom.x(i)},${geom.y(c.ema50)}` : null))
+    .filter(Boolean)
+    .join(" ");
+  const bodyW = Math.max(2, geom.step * 0.62);
+  const active = hoverIdx != null ? visible[hoverIdx] : visible[visible.length - 1];
+
+  return (
+    <div>
+      <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-zinc-400">
+        <span className="inline-flex items-center gap-1"><span className="inline-block h-0.5 w-4 bg-sky-400" />EMA20</span>
+        <span className="inline-flex items-center gap-1"><span className="inline-block h-0.5 w-4 bg-fuchsia-400" />EMA50</span>
+        <span className="inline-flex items-center gap-1"><span className="inline-block h-0.5 w-4 bg-amber-400" />BB(20,2)</span>
+        <span className="inline-flex items-center gap-1"><span className="inline-block h-0.5 w-4 bg-zinc-400" />BB middle</span>
+        <span className="ml-auto font-mono text-zinc-300">
+          {active ? (
+            <>
+              O {fmtPrice(active.open)} · H {fmtPrice(active.high)} · L {fmtPrice(active.low)} · C {fmtPrice(active.close)} · V {Math.round(active.volume).toLocaleString("ru-RU")}
+              {active.bb_upper != null && active.bb_lower != null
+                ? ` · BB ${fmtPrice(active.bb_lower)}…${fmtPrice(active.bb_upper)}`
+                : ""}
+            </>
+          ) : "—"}
+        </span>
+      </div>
+      <div className="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950">
+        <svg
+          ref={svgRef}
+          viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
+          className="h-auto w-full touch-none select-none"
+          onMouseMove={onMove}
+          onMouseLeave={() => setHoverIdx(null)}
+        >
+          {gridPrices.map((p) => (
+            <g key={p}>
+              <line
+                x1={PAD_L}
+                x2={VIEW_W - PAD_R}
+                y1={geom.y(p)}
+                y2={geom.y(p)}
+                stroke="#27272a"
+                strokeDasharray="3 4"
+              />
+              <text
+                x={PAD_L - 6}
+                y={geom.y(p) + 3}
+                textAnchor="end"
+                fontSize="10"
+                fill="#71717a"
+                fontFamily="monospace"
+              >
+                {fmtPrice(p)}
+              </text>
+            </g>
+          ))}
+          <line x1={PAD_L} x2={VIEW_W - PAD_R} y1={VOL_TOP} y2={VOL_TOP} stroke="#27272a" />
+          <text x={PAD_L - 6} y={VOL_TOP + 10} textAnchor="end" fontSize="9" fill="#71717a">
+            VOL
+          </text>
+
+          {visible.map((c, i) => {
+            const cx = geom.x(i);
+            const up = c.close >= c.open;
+            const color = up ? "#34d399" : "#f87171";
+            const top = geom.y(Math.max(c.open, c.close));
+            const bottom = geom.y(Math.min(c.open, c.close));
+            const bodyH = Math.max(1, bottom - top);
+            const vTop = geom.vy(c.volume);
+            return (
+              <g key={c.time}>
+                <line x1={cx} x2={cx} y1={geom.y(c.high)} y2={geom.y(c.low)} stroke={color} strokeWidth={1} />
+                <rect
+                  x={cx - bodyW / 2}
+                  y={top}
+                  width={bodyW}
+                  height={bodyH}
+                  fill={up ? "rgba(52,211,153,0.7)" : "rgba(248,113,113,0.7)"}
+                  stroke={color}
+                  strokeWidth={0.7}
+                />
+                <rect
+                  x={cx - bodyW / 2}
+                  y={vTop}
+                  width={bodyW}
+                  height={Math.max(1, VOL_BOTTOM - vTop)}
+                  fill={up ? "rgba(52,211,153,0.35)" : "rgba(248,113,113,0.35)"}
+                />
+              </g>
+            );
+          })}
+
+          {bbUpper && <polyline points={bbUpper} fill="none" stroke="#fbbf24" strokeWidth={1} opacity={0.85} />}
+          {bbLower && <polyline points={bbLower} fill="none" stroke="#fbbf24" strokeWidth={1} opacity={0.85} />}
+          {bbMiddle && (
+            <polyline points={bbMiddle} fill="none" stroke="#a1a1aa" strokeWidth={1} strokeDasharray="4 3" opacity={0.8} />
+          )}
+          {ema20 && <polyline points={ema20} fill="none" stroke="#38bdf8" strokeWidth={1.2} opacity={0.9} />}
+          {ema50 && <polyline points={ema50} fill="none" stroke="#e879f9" strokeWidth={1.1} opacity={0.8} />}
+
+          {hoverIdx != null && (
+            <line
+              x1={geom.x(hoverIdx)}
+              x2={geom.x(hoverIdx)}
+              y1={PRICE_TOP}
+              y2={VOL_BOTTOM}
+              stroke="#a1a1aa"
+              strokeDasharray="3 3"
+              strokeWidth={1}
+            />
+          )}
+
+          {[0, Math.floor(visible.length / 2), visible.length - 1].map((idx, pos) => {
+            const c = visible[idx];
+            if (!c) return null;
+            const d = new Date(c.time);
+            const label = `${String(d.getDate()).padStart(2, "0")}.${String(d.getMonth() + 1).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+            const anchor = pos === 0 ? "start" : pos === 2 ? "end" : "middle";
+            return (
+              <text
+                key={`${idx}-${pos}`}
+                x={geom.x(idx)}
+                y={VIEW_H - 5}
+                textAnchor={anchor}
+                fontSize="10"
+                fill="#71717a"
+              >
+                {label}
+              </text>
+            );
+          })}
+        </svg>
+      </div>
+    </div>
+  );
+}
+
+// ── Dialog ──────────────────────────────────────────────────────────────────
+
+interface Props {
+  symbol: string;
+  modeEnabled: boolean;
+  onClose: () => void;
+  onOpened?: () => void;
+}
+
+export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpened }: Props) {
+  const [timeframe, setTimeframe] = useState<MarketTimeframe>("5m");
+  const [data, setData] = useState<MarketCandlesResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const reqSeq = useRef(0);
+
+  const [side, setSide] = useState<ManualOrderSide>("LONG");
+  const [volume, setVolume] = useState(String(DEFAULT_VOLUME_USD));
+  const [slPct, setSlPct] = useState(String(DEFAULT_SL_PCT));
+  const [tpPct, setTpPct] = useState(String(DEFAULT_TP_PCT));
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [order, setOrder] = useState<ManualOrder | null>(null);
+  const onOpenedRef = useRef(onOpened);
+  onOpenedRef.current = onOpened;
+
+  const loadCandles = async (tf: MarketTimeframe) => {
+    const seq = ++reqSeq.current;
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const resp = await fetchMarketCandles(symbol, tf);
+      if (seq !== reqSeq.current) return;
+      setData(resp);
+    } catch (e) {
+      if (seq !== reqSeq.current) return;
+      setLoadError(friendlyError(e));
+    } finally {
+      if (seq === reqSeq.current) setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadCandles(timeframe);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [symbol, timeframe]);
+
+  // Показываем только данные текущего таймфрейма (кэш последнего ответа).
+  const candles = data?.timeframe === timeframe ? data.candles : [];
+  const indicators = data?.timeframe === timeframe ? data.indicators : null;
+  const lastClose = indicators?.last_close ?? candles[candles.length - 1]?.close ?? null;
+  const trendInfo = trendStrengthInfo(indicators?.adx ?? null);
+
+  const volumeNum = parsePositive(volume);
+  const slNum = parsePositive(slPct);
+  const tpNum = parsePositive(tpPct);
+  const lossUsd = volumeNum != null && slNum != null ? (volumeNum * slNum) / 100 : null;
+  const profitUsd = volumeNum != null && tpNum != null ? (volumeNum * tpNum) / 100 : null;
+  const slPrice = lastClose != null && slNum != null
+    ? side === "LONG" ? lastClose * (1 - slNum / 100) : lastClose * (1 + slNum / 100)
+    : null;
+  const tpPrice = lastClose != null && tpNum != null
+    ? side === "LONG" ? lastClose * (1 + tpNum / 100) : lastClose * (1 - tpNum / 100)
+    : null;
+
+  const orderBusy = order != null && (order.status === "pending" || order.status === "claimed");
+  const formValid = modeEnabled && volumeNum != null && slNum != null && tpNum != null
+    && volumeNum > 0 && slNum > 0 && slNum < 100 && tpNum > 0 && tpNum < 100
+    && !submitting && !orderBusy;
+
+  // Опрос статуса очереди/исполнения. Диалог не закрывается и не открывается
+  // сам: после закрытия сделки по TP/SL ручной вход больше не повторяется.
+  useEffect(() => {
+    if (!order || (order.status !== "pending" && order.status !== "claimed")) return;
+    let cancelled = false;
+    let openedNotified = false;
+    const id = window.setInterval(async () => {
+      try {
+        const r = await fetchManualOrder(order.id);
+        if (cancelled) return;
+        setOrder((prev) => {
+          if (!prev || prev.id !== r.order.id) return prev;
+          return r.order;
+        });
+        if (r.order.status === "done" && !openedNotified) {
+          openedNotified = true;
+          onOpenedRef.current?.();
+        }
+      } catch {
+        // Не роняем диалог из-за временного сбоя опроса.
+      }
+    }, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [order?.id, order?.status]);
+
+  const commitSl = () => {
+    const n = parsePositive(slPct);
+    if (n == null || n >= 100) setSlPct(String(DEFAULT_SL_PCT));
+    else setSlPct(String(Number(n.toFixed(4))));
+  };
+  const commitTp = () => {
+    const n = parsePositive(tpPct);
+    if (n == null || n >= 100) setTpPct(String(DEFAULT_TP_PCT));
+    else setTpPct(String(Number(n.toFixed(4))));
+  };
+
+  const submit = async () => {
+    if (!formValid) return;
+    setSubmitError(null);
+    setSubmitting(true);
+    try {
+      const r = await createManualOrder({
+        symbol,
+        side,
+        volume_usd: Number(volumeNum),
+        sl_pct: Number(slNum),
+        tp_pct: Number(tpNum),
+      });
+      setOrder(r.order);
+    } catch (e) {
+      setSubmitError(friendlyError(e));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const statusBadge = (() => {
+    if (!order) return null;
+    switch (order.status) {
+      case "pending":
+        return <Badge variant="secondary" className="text-xs">⏳ В очереди — ждёт бота</Badge>;
+      case "claimed":
+        return <Badge variant="secondary" className="text-xs">⚙️ Бот забирает ордер…</Badge>;
+      case "done":
+        return <Badge className="border-emerald-500/40 bg-emerald-600/20 text-xs text-emerald-300">✓ Позиция открыта</Badge>;
+      case "failed":
+        return <Badge variant="destructive" className="text-xs">✕ Не исполнен</Badge>;
+      case "cancelled":
+        return <Badge variant="outline" className="text-xs">Отменён</Badge>;
+      default:
+        return <Badge variant="outline" className="text-xs">{order.status}</Badge>;
+    }
+  })();
+
+  const orderResult = order?.result && typeof order.result === "object"
+    ? order.result as Record<string, unknown>
+    : null;
+
+  return (
+    <div
+      className="fixed inset-0 z-[60] flex items-start justify-center overflow-y-auto bg-black/75 p-3 sm:items-center sm:p-6"
+      onClick={onClose}
+    >
+      <div
+        className="my-auto w-full max-w-5xl rounded-xl border border-zinc-700 bg-zinc-900 text-white shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-4 py-3 sm:px-5">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-lg font-bold">{symbol}</h2>
+            <span className="rounded bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-300">
+              Ручной одноразовый вход
+            </span>
+            {lastClose != null && (
+              <span className="font-mono text-sm text-zinc-300">${fmtPrice(lastClose)}</span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-white"
+            title="Закрыть"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="space-y-4 p-4 sm:p-5">
+          {!modeEnabled && (
+            <div className="flex items-start gap-2 rounded-md border border-amber-700/60 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>
+                График доступен всегда, но отправка ручного ордера разрешена только в глобальном режиме
+                <b> «Ручной»</b> режима флота (сейчас выбран другой режим).
+              </span>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex overflow-hidden rounded-lg border border-zinc-700">
+              {TIMEFRAMES.map((tf) => (
+                <button
+                  key={tf}
+                  type="button"
+                  onClick={() => setTimeframe(tf)}
+                  className={`px-3 py-1.5 text-xs font-semibold transition ${
+                    timeframe === tf
+                      ? "bg-zinc-100 text-zinc-900"
+                      : "bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                  }`}
+                >
+                  {tf}
+                </button>
+              ))}
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => void loadCandles(timeframe)}
+              disabled={loading}
+              className="border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+            >
+              <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+              Обновить
+            </Button>
+            <div className="ml-auto flex flex-wrap items-center gap-2 text-xs">
+              <span className="inline-flex items-center gap-1 text-zinc-400">
+                <Activity className="h-3.5 w-3.5" />
+                Сила тренда (ADX):
+              </span>
+              <span className={`rounded-full border px-2 py-0.5 font-mono text-[11px] ${trendInfo.cls}`}>
+                {indicators?.adx != null ? indicators.adx.toFixed(1) : "—"} · {trendInfo.label}
+              </span>
+            </div>
+          </div>
+
+          {loading && candles.length === 0 ? (
+            <div className="flex h-[300px] items-center justify-center rounded-lg border border-zinc-800 bg-zinc-950 text-sm text-zinc-500">
+              <RefreshCw className="mr-2 h-4 w-4 animate-spin" /> Загрузка свечей…
+            </div>
+          ) : loadError ? (
+            <div className="rounded-lg border border-red-800/70 bg-red-950/30 px-3 py-3 text-sm text-red-300">
+              Не удалось загрузить свечи: {loadError}
+            </div>
+          ) : (
+            <CandleChart candles={candles} />
+          )}
+
+          {indicators && (
+            <div className="grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4">
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 px-2.5 py-1.5">
+                <div className="text-zinc-500">Bollinger middle</div>
+                <div className="font-mono text-amber-200">${fmtPrice(indicators.last_bb_middle)}</div>
+              </div>
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 px-2.5 py-1.5">
+                <div className="text-zinc-500">Bollinger upper / lower</div>
+                <div className="font-mono text-amber-200">
+                  ${fmtPrice(indicators.last_bb_upper)} / ${fmtPrice(indicators.last_bb_lower)}
+                </div>
+              </div>
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 px-2.5 py-1.5">
+                <div className="text-zinc-500">EMA20 / EMA50</div>
+                <div className="font-mono text-sky-300">
+                  ${fmtPrice(indicators.last_ema20)} / ${fmtPrice(indicators.last_ema50)}
+                </div>
+              </div>
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 px-2.5 py-1.5">
+                <div className="text-zinc-500">Объём последней свечи</div>
+                <div className="font-mono text-zinc-300">
+                  {candles.length ? Math.round(candles[candles.length - 1].volume).toLocaleString("ru-RU") : "—"}
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-3 sm:p-4">
+            <div className="grid gap-4 lg:grid-cols-2">
+              <div className="space-y-3">
+                <div>
+                  <div className="mb-1.5 text-xs font-semibold text-zinc-400">Направление</div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setSide("LONG")}
+                      className={`flex items-center justify-center gap-2 rounded-lg border-2 px-3 py-2.5 text-sm font-bold transition ${
+                        side === "LONG"
+                          ? "border-emerald-400 bg-emerald-500/20 text-emerald-200"
+                          : "border-zinc-700 bg-zinc-900 text-zinc-400 hover:border-emerald-600"
+                      }`}
+                    >
+                      <TrendingUp className="h-4 w-4" /> Buy / LONG
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSide("SHORT")}
+                      className={`flex items-center justify-center gap-2 rounded-lg border-2 px-3 py-2.5 text-sm font-bold transition ${
+                        side === "SHORT"
+                          ? "border-red-400 bg-red-500/20 text-red-200"
+                          : "border-zinc-700 bg-zinc-900 text-zinc-400 hover:border-red-600"
+                      }`}
+                    >
+                      <TrendingDown className="h-4 w-4" /> Sell / SHORT
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-zinc-400" htmlFor="manual-volume">
+                    Объём позиции (нотионал, USDT)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="manual-volume"
+                      type="number"
+                      inputMode="decimal"
+                      min="0"
+                      step="10"
+                      value={volume}
+                      onChange={(e) => { setVolume(e.target.value); setOrder(null); setSubmitError(null); }}
+                      onBlur={() => {
+                        const n = parsePositive(volume);
+                        setVolume(String(n != null ? Number(n.toFixed(2)) : DEFAULT_VOLUME_USD));
+                      }}
+                      className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 font-mono text-sm text-zinc-100 focus:border-sky-500 focus:outline-none"
+                    />
+                    <span className="text-sm text-zinc-400">USDT</span>
+                  </div>
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    {[50, 100, 500, 1000].map((v) => (
+                      <button
+                        key={v}
+                        type="button"
+                        onClick={() => { setVolume(String(v)); setOrder(null); setSubmitError(null); }}
+                        className="rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-300 hover:bg-zinc-800"
+                      >
+                        ${v}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-3">
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-zinc-400" htmlFor="manual-sl">
+                      Стоп-лосс (SL), %
+                    </label>
+                    <input
+                      id="manual-sl"
+                      type="number"
+                      inputMode="decimal"
+                      min="0"
+                      max="100"
+                      step="0.1"
+                      value={slPct}
+                      onChange={(e) => { setSlPct(e.target.value); setOrder(null); setSubmitError(null); }}
+                      onBlur={commitSl}
+                      className="w-full rounded-md border border-red-800/70 bg-zinc-900 px-3 py-2 font-mono text-sm text-red-200 focus:border-red-500 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-zinc-400" htmlFor="manual-tp">
+                      Тейк-профит (TP), %
+                    </label>
+                    <input
+                      id="manual-tp"
+                      type="number"
+                      inputMode="decimal"
+                      min="0"
+                      max="100"
+                      step="0.1"
+                      value={tpPct}
+                      onChange={(e) => { setTpPct(e.target.value); setOrder(null); setSubmitError(null); }}
+                      onBlur={commitTp}
+                      className="w-full rounded-md border border-emerald-800/70 bg-zinc-900 px-3 py-2 font-mono text-sm text-emerald-200 focus:border-emerald-500 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5 rounded-lg border border-zinc-800 bg-zinc-900/70 p-3 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-zinc-400">Потеря при SL</span>
+                    <span className="font-mono font-semibold text-red-300">
+                      {lossUsd != null ? `−$${Math.abs(lossUsd).toFixed(2)} USDT` : "—"}
+                      {slPrice != null ? ` · ${side === "LONG" ? "ниже" : "выше"} $${fmtPrice(slPrice)}` : ""}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-zinc-400">Прибыль при TP</span>
+                    <span className="font-mono font-semibold text-emerald-300">
+                      {profitUsd != null ? `+$${profitUsd.toFixed(2)} USDT` : "—"}
+                      {tpPrice != null ? ` · ${side === "LONG" ? "выше" : "ниже"} $${fmtPrice(tpPrice)}` : ""}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-zinc-500">
+                    Расчёт от цены последней свечи; фактический вход — по рынку, SL/TP пересчитываются от цены исполнения.
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-4 flex flex-col gap-2 border-t border-zinc-800 pt-3 sm:flex-row sm:items-center sm:justify-between">
+              <p className="text-[11px] text-zinc-500">
+                Вход одноразовый: TP1 закрывает 100% позиции. После SL дальше работает обычная
+                reverse-цепочка, expiry и min-profit логика бота. После закрытия вход не
+                переоткрывается автоматически.
+              </p>
+              <Button
+                size="sm"
+                onClick={() => void submit()}
+                disabled={!formValid}
+                className={side === "LONG" ? "bg-emerald-600 text-white hover:bg-emerald-500" : "bg-red-600 text-white hover:bg-red-500"}
+              >
+                {submitting || orderBusy ? <RefreshCw className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : null}
+                {submitting || orderBusy ? "Отправка…" : side === "LONG" ? `Открыть LONG · $${volumeNum ?? "—"}` : `Открыть SHORT · $${volumeNum ?? "—"}`}
+              </Button>
+            </div>
+
+            {submitError && (
+              <div className="mt-3 rounded-md border border-red-800/70 bg-red-950/30 px-3 py-2 text-xs text-red-300">
+                {submitError}
+              </div>
+            )}
+
+            {order && (
+              <div className={`mt-3 rounded-md border px-3 py-2 text-xs ${
+                order.status === "done"
+                  ? "border-emerald-700/60 bg-emerald-950/20 text-emerald-200"
+                  : order.status === "failed"
+                    ? "border-red-800/70 bg-red-950/30 text-red-300"
+                    : "border-zinc-700 bg-zinc-900/70 text-zinc-300"
+              }`}>
+                <div className="flex flex-wrap items-center gap-2">
+                  {statusBadge}
+                  <span className="font-mono text-zinc-400">заявка #{order.id}</span>
+                  <span className="text-zinc-400">
+                    {order.side} · ${order.volume_usd} · SL {order.sl_pct}% · TP {order.tp_pct}%
+                  </span>
+                </div>
+                {order.status === "done" && orderResult && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-emerald-200/90">
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    {orderResult.entry_price != null && <span>entry ${fmtPrice(Number(orderResult.entry_price))}</span>}
+                    {orderResult.qty != null && <span>qty {String(orderResult.qty)}</span>}
+                    {orderResult.sl_price != null && <span>SL ${fmtPrice(Number(orderResult.sl_price))}</span>}
+                    {orderResult.tp1_price != null && <span>TP ${fmtPrice(Number(orderResult.tp1_price))}</span>}
+                  </div>
+                )}
+                {order.note && (
+                  <div className="mt-1 text-[11px] text-zinc-400">{order.note}</div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

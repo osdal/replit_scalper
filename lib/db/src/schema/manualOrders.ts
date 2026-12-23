@@ -1,0 +1,45 @@
+import { sqliteTable, text, real, integer } from "drizzle-orm/sqlite-core";
+
+// Единственный источник DDL: lazy-создание в routes/manual-orders.ts и init-db
+// берут SQL отсюда, чтобы колонки не расходились с Drizzle-схемой.
+export const MANUAL_ORDERS_CREATE_SQL = `CREATE TABLE IF NOT EXISTS manual_orders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  symbol TEXT NOT NULL,
+  side TEXT NOT NULL,
+  volume_usd REAL NOT NULL,
+  sl_pct REAL NOT NULL,
+  tp_pct REAL NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  note TEXT,
+  result TEXT,
+  claim_token TEXT,
+  created_at TEXT NOT NULL,
+  claimed_at TEXT,
+  processed_at TEXT
+)`;
+
+export const MANUAL_ORDERS_MIGRATIONS: string[] = [
+  "ALTER TABLE manual_orders ADD COLUMN note TEXT",
+  "ALTER TABLE manual_orders ADD COLUMN result TEXT",
+  "ALTER TABLE manual_orders ADD COLUMN claim_token TEXT",
+  "ALTER TABLE manual_orders ADD COLUMN claimed_at TEXT",
+  "ALTER TABLE manual_orders ADD COLUMN processed_at TEXT",
+];
+
+export const manualOrdersTable = sqliteTable("manual_orders", {
+  id:           integer("id").primaryKey({ autoIncrement: true }),
+  symbol:       text("symbol").notNull(),
+  side:         text("side").notNull(),           // LONG | SHORT
+  volume_usd:   real("volume_usd").notNull(),     // notional position size in USDT
+  sl_pct:       real("sl_pct").notNull(),         // e.g. 0.5 = 0.5%
+  tp_pct:       real("tp_pct").notNull(),         // e.g. 1.0 = 1%
+  status:       text("status").notNull().default("pending"), // pending|claimed|done|failed|cancelled
+  note:         text("note"),
+  result:       text("result"),                   // JSON: entry/qty/trade_id/error
+  claim_token:  text("claim_token"),
+  created_at:   text("created_at").notNull(),
+  claimed_at:   text("claimed_at"),
+  processed_at: text("processed_at"),
+});
+
+export type ManualOrderRow = typeof manualOrdersTable.$inferSelect;

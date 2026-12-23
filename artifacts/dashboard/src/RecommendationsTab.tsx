@@ -21,6 +21,7 @@ interface Props {
   bots: RecommendationBot[];
   loading?: boolean;
   onChanged?: () => void;
+  onOpenManual?: (symbol: string) => void;
 }
 
 type SortKey = "score" | "atr" | "ema" | "move" | "symbol";
@@ -72,7 +73,7 @@ function atrCls(regime: MarketIndicator["atr_regime"]) {
 }
 
 
-export default function RecommendationsTab({ indicators, bots, loading, onChanged }: Props) {
+export default function RecommendationsTab({ indicators, bots, loading, onChanged, onOpenManual }: Props) {
   const [sortKey, setSortKey] = useState<SortKey>("score");
   const [filter, setFilter] = useState<FilterKey>("all");
   const [busyBot, setBusyBot] = useState<string | null>(null);
@@ -233,7 +234,14 @@ export default function RecommendationsTab({ indicators, bots, loading, onChange
                       <TableCell className="text-xs text-zinc-600">{idx + 1}</TableCell>
                       <TableCell>
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-semibold text-zinc-100">{ind.symbol}</span>
+                          <button
+                            type="button"
+                            onClick={() => onOpenManual?.(ind.symbol)}
+                            className="rounded px-1 py-0.5 -mx-1 font-semibold text-zinc-100 transition hover:bg-zinc-800 hover:text-sky-300"
+                            title={onOpenManual ? "Открыть график и ручной одноразовый вход" : undefined}
+                          >
+                            {ind.symbol}
+                          </button>
                           <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
                             {ind.timeframe}
                           </span>

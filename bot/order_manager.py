@@ -287,6 +287,8 @@ class OrderManager:
         # Последнее залогированное (configured, effective) для [LEVERAGE] clamped,
         # чтобы логировать зажим на старте и при каждом изменении, но не каждый вход.
         self._last_leverage_log: Optional[Tuple[int, int]] = None
+        # Причина последнего отказа open_position (для ack ручной заявки).
+        self.last_open_error: Optional[str] = None
 
     # ------------------------------------------------------------------ #
     #  Read-only cache helpers                                             #
@@ -1116,8 +1118,13 @@ class OrderManager:
         sl_price: float,
         tp1_price: float,
         tp2_price: float,
+        tp1_close_pct_override: Optional[float] = None,
     ) -> None:
-        tp1_close_pct = self.cfg.tp1_close_pct
+        tp1_close_pct = (
+            float(tp1_close_pct_override)
+            if tp1_close_pct_override is not None
+            else self.cfg.tp1_close_pct
+        )
         tp1_qty = await self._adjust_qty(total_qty * tp1_close_pct / 100, mode="live")
         tp2_qty = await self._adjust_qty(total_qty - tp1_qty, mode="live")
         self.log.info(f"[ORDER] Placing all orders | sl_qty={total_qty} tp1_qty={tp1_qty} tp2_qty={tp2_qty}")
@@ -2299,6 +2306,10 @@ class OrderManager:
         recovery_target: Optional[float] = None,
         mode: Optional[str] = None,
         dust_offset_qty: float = 0.0,
+        notional_usd: Optional[float] = None,
+        tp1_close_pct_override: Optional[float] = None,
+        manual_sl_pct: Optional[float] = None,
+        manual_tp_pct: Optional[float] = None,
     ) -> Optional[Tuple[float, float]]:
         """Открывает позицию.
 
@@ -2308,7 +2319,13 @@ class OrderManager:
         противоположную. Итоговая позиция на бирже должна равняться плановой
         qty, поэтому ордер шлётся на qty - dust_offset_qty, а TP/SL и учёт
         считаются по полному размеру qty (остаток + новая часть).
+
+        notional_usd — явный размер позиции в USDT (нотионал, НЕ маржа) для
+        ручного входа: qty = notional / entry, обычные position_size_* проверки
+        пропускаются, а недобор до minNotional отклоняется, а не поднимается.
+        manual_sl_pct/manual_tp_pct — пересчёт SL/TP от фактической цены входа.
         """
+        self.last_open_error = None
         if mode is None:
             mode = self.cfg.mode
         # Перечитываем YAML перед каждым входом: дашборд пишет правки в файл,
@@ -2365,7 +2382,8 @@ class OrderManager:
         # при входе (см. sizing ниже).
         pct_margin = 0.0
         pct_free_balance = 0.0
-        if not is_recovery and self.cfg.position_size_usd <= 0:
+        if (not is_recovery and notional_usd is None
+                and self.cfg.position_size_usd <= 0):
             try:
                 pct = float(getattr(self.cfg, "position_size_pct", 0.0) or 0.0)
             except (TypeError, ValueError):
@@ -2407,7 +2425,14 @@ class OrderManager:
                     margin = round(margin, 2)
                 pct_margin = margin if margin > 0 else 0.0
 
-        if is_recovery:
+        if notional_usd is not None and notional_usd > 0:
+            # Ручной вход: явный нотионал позиции в USDT (qty = notional / entry).
+            raw_qty = float(notional_usd) / signal.entry_price
+            self.log.info(
+                f"[LIVE] Size by manual notional | notional=${notional_usd:.2f} "
+                f"entry={signal.entry_price:.6f} qty={raw_qty:.6f}"
+            )
+        elif is_recovery:
             # Recovery FIRST — must size to cover debt, ignore fixed sizing
             # Recovery: qty = target_profit / (entry * tp1_pct%)
             # This ensures TP1 hit covers debt + bonus
@@ -2501,6 +2526,14 @@ class OrderManager:
             entry_px = float(signal.entry_price)
             if min_notional > 0:
                 if qty * entry_px < min_notional:
+                    if notional_usd is not None:
+                        msg = (
+                            f"Manual volume ${float(notional_usd):.2f} is below "
+                            f"minNotional ${min_notional:.2f} (qty={qty} entry={entry_px})"
+                        )
+                        self.log.warning(f"[LIVE] {msg} — skipping entry")
+                        self.last_open_error = msg
+                        return None
                     need = min_notional / entry_px
                     try:
                         step = float(self._step_size or 0.0)
@@ -2552,12 +2585,18 @@ class OrderManager:
                 return None
             if (min_notional > 0 and entry_px > 0
                     and order_qty * entry_px < min_notional):
+                msg = (
+                    f"new part below minNotional after dust offset: "
+                    f"order={order_qty:.6f} notional≈${order_qty * entry_px:.4f} "
+                    f"< minNotional=${min_notional:.2f}"
+                )
                 self.log.warning(
                     f"[DUST] new part below minNotional after dust offset — "
                     f"entry skipped | planned={qty:.6f} dust={dust:+.6f} "
                     f"order={order_qty:.6f} notional≈${order_qty * entry_px:.4f} "
                     f"< minNotional=${min_notional:.2f}"
                 )
+                self.last_open_error = msg
                 return None
             self.log.info(
                 f"[DUST] offset applied | exchange={dust:+.6f} planned_total={qty:.6f} "
@@ -2572,17 +2611,23 @@ class OrderManager:
             )
 
         if qty <= 0:
+            msg = (
+                f"Calculated qty={raw_qty:.6f} rounds to 0 after stepSize adjustment "
+                f"(stepSize={self._step_size})"
+            )
             self.log.error(
-                f"[LIVE] Calculated qty={raw_qty:.6f} rounds to 0 after stepSize adjustment "
-                f"(stepSize={self._step_size}) — skipping order. "
+                f"[LIVE] {msg} — skipping order. "
                 f"Increase risk_pct or reduce leverage."
             )
+            self.last_open_error = msg
             return None
 
         # tp1_close_pct — обычная логика конфига. x2 больше не форсирует 100%
         # на первой ноге: формула включается только с 5-й ноги, а частичные TP
         # на ногах 1–4 разрешены (как в chain_mode=off).
         tp1_close_pct = 100.0 if is_recovery else self.cfg.tp1_close_pct
+        if tp1_close_pct_override is not None:
+            tp1_close_pct = float(tp1_close_pct_override)
 
         if mode == "live":
             await self._set_leverage()
@@ -2670,12 +2715,30 @@ class OrderManager:
                 await self._place_exchange_backstop(signal.direction, adjusted_sl, qty=qty)
                 return entry_price, qty, tp1_price
             else:
+                order_sl = signal.sl_price
+                order_tp1 = signal.tp1_price
+                order_tp2 = signal.tp2_price
+                if manual_sl_pct is not None or manual_tp_pct is not None:
+                    sl_pct = float(manual_sl_pct if manual_sl_pct is not None else self.cfg.sl_pct)
+                    tp_pct = float(manual_tp_pct if manual_tp_pct is not None else self.cfg.tp1_pct)
+                    if signal.direction == "LONG":
+                        order_sl = entry_price * (1.0 - sl_pct / 100.0)
+                        order_tp1 = entry_price * (1.0 + tp_pct / 100.0)
+                    else:
+                        order_sl = entry_price * (1.0 + sl_pct / 100.0)
+                        order_tp1 = entry_price * (1.0 - tp_pct / 100.0)
+                    order_tp2 = order_tp1
+                    self.log.info(
+                        f"[MANUAL] SL/TP recomputed from fill | entry={entry_price:.6f} "
+                        f"sl={order_sl:.6f} ({sl_pct}%) tp1={order_tp1:.6f} ({tp_pct}%)"
+                    )
                 await self._place_all_orders(
                     direction=signal.direction,
                     total_qty=qty,
-                    sl_price=signal.sl_price,
-                    tp1_price=signal.tp1_price,
-                    tp2_price=signal.tp2_price,
+                    sl_price=order_sl,
+                    tp1_price=order_tp1,
+                    tp2_price=order_tp2,
+                    tp1_close_pct_override=tp1_close_pct,
                 )
             return entry_price, qty
 

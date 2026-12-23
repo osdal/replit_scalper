@@ -27,8 +27,14 @@ const {
   tradesTable,
   ledgerTable,
 } = await import("@workspace/db/schema");
-const { GRID_HISTORY_CREATE_SQL, GRID_HISTORY_MIGRATIONS, GRID_CREATE_SQL, GRID_MIGRATIONS } =
-  await import("@workspace/db");
+const {
+  GRID_HISTORY_CREATE_SQL,
+  GRID_HISTORY_MIGRATIONS,
+  GRID_CREATE_SQL,
+  GRID_MIGRATIONS,
+  MANUAL_ORDERS_CREATE_SQL,
+  MANUAL_ORDERS_MIGRATIONS,
+} = await import("@workspace/db");
 const { sanitizeMaxPositions } = await import("./lib/slotReservations");
 
 // Use absolute paths from .env for reliability
@@ -560,6 +566,11 @@ await db.run(sql.raw(GRID_CREATE_SQL));
 
 // То же для таблицы grids: DDL + идемпотентные миграции для старых БД.
 for (const migration of GRID_MIGRATIONS) {
+  await db.run(sql.raw(migration)).catch(() => { /* колонка уже есть */ });
+}
+
+await db.run(sql.raw(MANUAL_ORDERS_CREATE_SQL));
+for (const migration of MANUAL_ORDERS_MIGRATIONS) {
   await db.run(sql.raw(migration)).catch(() => { /* колонка уже есть */ });
 }
 

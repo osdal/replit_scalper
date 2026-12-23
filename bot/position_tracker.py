@@ -93,6 +93,7 @@ class Position:
     remaining_qty: float
     tp1_hit: bool = False
     closed: bool = False
+    full_tp_close: bool = False      # True: TP1 закрывает 100% позиции (ручной одноразовый вход)
     realized_pnl: float = 0.0
     entry_timestamp: Optional[object] = None
     entry_ema_fast: float = 0.0
@@ -175,6 +176,7 @@ class PositionTracker:
             "total_qty":     p.total_qty,
             "remaining_qty": p.remaining_qty,
             "tp1_hit":       p.tp1_hit,
+            "full_tp_close": p.full_tp_close,
             "realized_pnl":  p.realized_pnl,
             "entry_timestamp": str(p.entry_timestamp) if p.entry_timestamp else None,
             "entry_ema_fast":  p.entry_ema_fast,
@@ -235,6 +237,7 @@ class PositionTracker:
                 total_qty=data["total_qty"],
                 remaining_qty=data["remaining_qty"],
                 tp1_hit=data.get("tp1_hit", False),
+                full_tp_close=data.get("full_tp_close", False),
                 realized_pnl=data.get("realized_pnl", 0.0),
                 entry_timestamp=data.get("entry_timestamp"),
                 entry_ema_fast=data.get("entry_ema_fast", 0.0),
@@ -816,6 +819,7 @@ class PositionTracker:
         reversed_from_qty: float = 0.0,
         reversed_from_entry: float = 0.0,
         reverse_chain_step: int = 0,
+        full_tp_close: bool = False,
     ) -> None:
         # Reverse — продолжение того же цикла/строки БД, поэтому фактическое
         # время входа исходной ноги переносится в обратную ногу: окно закрытия
@@ -865,6 +869,7 @@ class PositionTracker:
             reversed_from_entry=reversed_from_entry,
             entry_fill_ms=carried_fill_ms,
             reverse_chain_step=int(reverse_chain_step or 0),
+            full_tp_close=bool(full_tp_close),
         )
         self._trade_id = None
         self._entry_fill_ms = carried_fill_ms
@@ -886,9 +891,16 @@ class PositionTracker:
         self, signal: Signal, qty: float,
         is_recovery: bool = False, recovery_chain_id: Optional[int] = None,
         reject_reason: Optional[str] = None,
+        full_tp_close: bool = False,
     ) -> None:
         """Открывает позицию и репортит в БД."""
-        self.open(signal, qty, is_recovery=is_recovery, recovery_chain_id=recovery_chain_id, reject_reason=reject_reason)
+        self.open(
+            signal, qty,
+            is_recovery=is_recovery,
+            recovery_chain_id=recovery_chain_id,
+            reject_reason=reject_reason,
+            full_tp_close=full_tp_close,
+        )
         await self._report_open(signal, qty, reject_reason=reject_reason)
         await self._capture_entry_fill_ms()
         self._save_state()
@@ -970,7 +982,8 @@ class PositionTracker:
                 if p.is_reverse or p.is_recovery:
                     qty_to_close = p.remaining_qty
                 else:
-                    tp1_qty = round(p.total_qty * self.cfg.tp1_close_pct / 100, 6)
+                    tp1_pct = 100.0 if getattr(p, "full_tp_close", False) else self.cfg.tp1_close_pct
+                    tp1_qty = round(p.total_qty * tp1_pct / 100, 6)
                     qty_to_close = min(tp1_qty, p.remaining_qty)
                 # Лог входа в обработку TP1
                 self.log.info(f"[TP1_START] position_id={self._trade_id} current_price={close_price} qty_to_close={qty_to_close} total_qty={p.total_qty}")
@@ -992,7 +1005,8 @@ class PositionTracker:
                     self.log.info(f"[TP1_RETURN] type=tuple pnl={pnl:.4f} exit_reason=TP1")
                     return pnl, "TP1"
 
-                tp1_qty = round(p.total_qty * self.cfg.tp1_close_pct / 100, 6)
+                tp1_pct = 100.0 if getattr(p, "full_tp_close", False) else self.cfg.tp1_close_pct
+                tp1_qty = round(p.total_qty * tp1_pct / 100, 6)
                 tp1_qty = min(tp1_qty, p.remaining_qty)
                 pnl = self._calc_pnl(p.direction, p.entry_price, close_price, tp1_qty)
                 p.realized_pnl += pnl
@@ -1056,7 +1070,10 @@ class PositionTracker:
         is_recovery_tp1_full_close = hit == "TP1" and p and p.is_recovery
         tp1_qty = 0.0
         if hit == "TP1" and p and not p.is_recovery:
-            tp1_qty = round(p.total_qty * self.cfg.tp1_close_pct / 100, 6)
+            tp1_close_pct = (
+                100.0 if getattr(p, "full_tp_close", False) else self.cfg.tp1_close_pct
+            )
+            tp1_qty = round(p.total_qty * tp1_close_pct / 100, 6)
             tp1_qty = min(tp1_qty, p.remaining_qty)
 
         # Сохраняем trade_id и tp1_hit ДО apply_hit (который может вызвать _clear_state)

@@ -471,6 +471,43 @@ async def _is_relay_only(cfg, log) -> bool:
     return bool(val)
 
 
+# Кэш глобального режима флота (semi_auto | manual | auto): короткий TTL 2с,
+# чтобы обычные проверки не долбили API. Для входов (свои сигналы и relay)
+# вызываем с force=True — переключение в manual должно остановить автовход
+# сразу, без окна устаревшего режима. При сбое API держим последний успешный
+# режим, иначе считаем semi_auto (обычная торговля бота).
+_GLOBAL_MODE_CACHE: dict = {"ts": 0.0, "mode": None, "symbol": None}
+
+
+async def _get_global_mode(reporter, log, force: bool = False) -> str:
+    now = time.time()
+    same_symbol = _GLOBAL_MODE_CACHE.get("symbol") == getattr(reporter, "symbol", None)
+    if (
+        not force
+        and same_symbol
+        and _GLOBAL_MODE_CACHE.get("mode") is not None
+        and (now - float(_GLOBAL_MODE_CACHE.get("ts", 0.0))) < 2.0
+    ):
+        return str(_GLOBAL_MODE_CACHE["mode"])
+    fetched = None
+    if reporter is not None:
+        try:
+            fetched = await reporter.get_global_mode()
+        except Exception as e:
+            log.debug(f"[GLOBAL_MODE] check failed: {e}")
+    if fetched in ("semi_auto", "manual", "auto"):
+        mode = fetched
+        _GLOBAL_MODE_CACHE.update(
+            ts=now, mode=mode, symbol=getattr(reporter, "symbol", None)
+        )
+        return mode
+    if same_symbol:
+        prev = _GLOBAL_MODE_CACHE.get("mode")
+        if prev in ("semi_auto", "manual", "auto"):
+            return str(prev)
+    return "semi_auto"
+
+
 def _simulate_exit(direction, entry, sl, tp1, klines):
     """Возвращает (exit_reason, exit_price, exit_open_time_ms) по историческим свечам."""
     direction = direction.upper()
@@ -4733,6 +4770,11 @@ async def _run_live_or_paper(
             if await _is_relay_only(cfg, log):
                 log.debug("[RELAY] relay-only mode — own entry skipped")
                 return
+            # Глобальный ручной режим: автоматические входы по сигналам запрещены.
+            # Разрешены только явные одноразовые ручные заявки из диалога.
+            if await _get_global_mode(reporter, log, force=True) == "manual":
+                log.info(f"[GLOBAL_MODE] manual — own entry skipped ({cfg.symbol})")
+                return
             # Режим auto пока не реализован (заглушка) — новые позиции не открываем.
             if getattr(cfg, "trade_mode", "manual") == "auto":
                 log.info(f"[TRADE_MODE] auto not implemented yet — entry skipped ({cfg.symbol})")
@@ -5380,6 +5422,10 @@ async def _run_live_or_paper(
             if _stop_requested:
                 log.info("[STOP] graceful stop requested — relay entry skipped")
                 return False, "graceful_stop"
+            # Глобальный ручной режим: автоматические relay-входы запрещены.
+            if await _get_global_mode(reporter, log, force=True) == "manual":
+                log.info("[RELAY] global manual mode — relay entry skipped")
+                return False, "global_manual"
             # Защита от «просроченных» сигналов.
             created = payload.get("created_at")
             if created:
@@ -5520,6 +5566,210 @@ async def _run_live_or_paper(
             ws_ts=ws_price.get("ts", 0.0),
             logger=log,
         )
+
+    async def _manual_order_consumer():
+        """Исполняет явные одноразовые ручные заявки (глобальный режим manual).
+
+        Заявка захватывается атомарно через API (claim) и после входа ack'ается
+        (done/failed) — повторно она никогда не откроется. Вход идёт с явным
+        нотионалом, TP1 закрывает 100% позиции; дальше работают обычные SL/TP,
+        reverse-цепочка, expiry и min-profit правила бота.
+        """
+        try:
+            poll_sec = float(os.getenv("MANUAL_ORDER_POLL_SEC", "1") or "1")
+        except (TypeError, ValueError):
+            poll_sec = 1.0
+        poll_sec = max(0.5, min(poll_sec, 10.0))
+        while not shutdown_event.is_set():
+            order = None
+            try:
+                if shutdown_event.is_set():
+                    break
+                if await _get_global_mode(reporter, log) != "manual":
+                    await asyncio.sleep(poll_sec)
+                    continue
+                order = await reporter.claim_manual_order()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.debug(f"[MANUAL] poll error: {e}")
+            if not order:
+                await asyncio.sleep(poll_sec)
+                continue
+
+            order_id = int(order.get("id") or 0)
+            claim_token = str(order.get("claim_token") or "")
+            acked = False
+            slot_reserved = False
+
+            async def _ack(status: str, result: Optional[dict] = None,
+                           note: Optional[str] = None) -> None:
+                nonlocal acked
+                if acked or not order_id or not claim_token:
+                    return
+                try:
+                    ok = await reporter.ack_manual_order(
+                        order_id, claim_token, status, result=result, note=note
+                    )
+                    if ok:
+                        acked = True
+                except Exception as e:
+                    log.warning(f"[MANUAL] ack failed for order #{order_id}: {e}")
+
+            try:
+                # Свежая проверка режима: переключение могло произойти между
+                # claim и фактическим входом. Вне manual ручной ордер не открываем.
+                mode_now = await reporter.get_global_mode()
+                if mode_now != "manual":
+                    await _ack("failed", note="global mode is not manual")
+                    continue
+                if shutdown_event.is_set():
+                    await _ack("failed", note="shutdown")
+                    continue
+                if _stop_requested:
+                    await _ack("failed", note="graceful_stop")
+                    continue
+
+                symbol = str(order.get("symbol") or "").upper()
+                if symbol != str(cfg.symbol).upper():
+                    await _ack("failed", note=f"symbol mismatch: {symbol}")
+                    continue
+                side = str(order.get("side") or "").upper()
+                try:
+                    volume_usd = float(order.get("volume_usd") or 0.0)
+                    sl_pct = float(order.get("sl_pct") or 0.0)
+                    tp_pct = float(order.get("tp_pct") or 0.0)
+                except (TypeError, ValueError):
+                    await _ack("failed", note="invalid order numbers")
+                    continue
+                if (side not in ("LONG", "SHORT")
+                        or not (volume_usd > 0) or not (sl_pct > 0) or not (tp_pct > 0)):
+                    await _ack("failed", note="invalid order payload")
+                    continue
+
+                # ARM-гейт (live): ручной вход тоже требует armed.
+                if os.getenv("REQUIRE_ARM", "false").lower() == "true" and not await _is_armed(cfg, log):
+                    log.info(f"[MANUAL] {cfg.symbol} not armed — order #{order_id} skipped")
+                    await _ack("failed", note="not_armed")
+                    continue
+                # Защита от второй позиции по тому же символу.
+                if tracker.has_open_position():
+                    log.info(f"[MANUAL] position already open — order #{order_id} skipped")
+                    await _ack("failed", note="position_already_open")
+                    continue
+                # Глобальный риск-контроль и атомарный слот.
+                if recovery:
+                    slot_check = await recovery.can_open(reserve=True)
+                    if not slot_check.get("allowed", True):
+                        reason = slot_check.get("reason", "risk_block")
+                        log.warning(
+                            f"[MANUAL] blocked by risk: reason={reason} "
+                            f"positions={slot_check.get('positions_open')} order=#{order_id}"
+                        )
+                        await _ack("failed", note=f"risk:{reason}")
+                        continue
+                    slot_reserved = bool(slot_check.get("reservation_id"))
+
+                entry_px = await _latest_price()
+                if not entry_px or entry_px <= 0:
+                    await _ack("failed", note="price_unavailable")
+                    continue
+                if side == "LONG":
+                    sl_px = entry_px * (1.0 - sl_pct / 100.0)
+                    tp_px = entry_px * (1.0 + tp_pct / 100.0)
+                else:
+                    sl_px = entry_px * (1.0 + sl_pct / 100.0)
+                    tp_px = entry_px * (1.0 - tp_pct / 100.0)
+                manual_signal = Signal(
+                    direction=side,
+                    entry_price=entry_px,
+                    sl_price=sl_px,
+                    tp1_price=tp_px,
+                    tp2_price=tp_px,
+                    timestamp=pd.Timestamp.utcnow(),
+                    preset="manual",
+                    mode=cfg.mode,
+                )
+                log.info(
+                    f"[MANUAL] executing order #{order_id} | {side} {cfg.symbol} "
+                    f"notional=${volume_usd:.2f} sl={sl_pct}% tp={tp_pct}% "
+                    f"ref_entry={entry_px}"
+                )
+                # Ещё одна свежая проверка прямо перед ордером: за время
+                # проверки arm/риска и получения цены режим мог смениться.
+                if await reporter.get_global_mode() != "manual":
+                    await _ack("failed", note="global mode is not manual")
+                    continue
+                result = await order_mgr.open_position(
+                    manual_signal,
+                    mode=cfg.mode,
+                    notional_usd=volume_usd,
+                    tp1_close_pct_override=100.0,
+                    manual_sl_pct=sl_pct,
+                    manual_tp_pct=tp_pct,
+                )
+                if result is None:
+                    reason = getattr(order_mgr, "last_open_error", None) or "open_failed"
+                    log.warning(f"[MANUAL] order #{order_id} open failed: {reason}")
+                    await _ack("failed", note=reason)
+                    continue
+                fill_entry, qty = float(result[0]), float(result[1])
+                # Трекер и последующая reverse-логика должны видеть SL/TP,
+                # пересчитанные от фактической цены входа.
+                if side == "LONG":
+                    fill_sl = fill_entry * (1.0 - sl_pct / 100.0)
+                    fill_tp = fill_entry * (1.0 + tp_pct / 100.0)
+                else:
+                    fill_sl = fill_entry * (1.0 + sl_pct / 100.0)
+                    fill_tp = fill_entry * (1.0 - tp_pct / 100.0)
+                manual_signal.entry_price = fill_entry
+                manual_signal.sl_price = fill_sl
+                manual_signal.tp1_price = fill_tp
+                manual_signal.tp2_price = fill_tp
+                await tracker.open_async(manual_signal, qty=qty, full_tp_close=True)
+                if tracker.position is not None:
+                    tracker.position.backstop_algo_id = order_mgr.backstop_algo_id
+                    tracker.position.exchange_tp_price = order_mgr.exchange_tp_price
+                    tracker._save_state()
+                # Слот занят открытой позицией — не освобождаем.
+                slot_reserved = False
+                trade_id = getattr(tracker, "_trade_id", None)
+                result_payload = {
+                    "order_id": order_id,
+                    "trade_id": trade_id,
+                    "symbol": cfg.symbol,
+                    "side": side,
+                    "entry_price": fill_entry,
+                    "qty": qty,
+                    "notional_usd": volume_usd,
+                    "sl_pct": sl_pct,
+                    "tp_pct": tp_pct,
+                    "sl_price": fill_sl,
+                    "tp1_price": fill_tp,
+                }
+                await _ack("done", result=result_payload)
+                events.info(
+                    f"MANUAL_ORDER_OPEN | {side} {cfg.symbol} order=#{order_id} "
+                    f"entry={fill_entry} qty={qty} notional=${volume_usd:.2f}"
+                )
+                log.info(
+                    f"[MANUAL] order #{order_id} opened | {side} {cfg.symbol} "
+                    f"entry={fill_entry} qty={qty} sl={fill_sl} tp1={fill_tp}"
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.error(f"[MANUAL] order #{order_id} error: {e}", exc_info=True)
+                await _ack("failed", note=f"error:{type(e).__name__}: {str(e)[:200]}")
+            finally:
+                if slot_reserved and recovery:
+                    try:
+                        await recovery.release_slot()
+                    except Exception:
+                        pass
+            await asyncio.sleep(poll_sec)
+
+    manual_order_task = asyncio.create_task(_manual_order_consumer())
 
     # FIX 3: последний залогированный источник триггерной цены. Обычные тики —
     # debug, а СМЕНА источника (last→mark→rest) — info, чтобы аудит видел
@@ -6135,7 +6385,7 @@ async def _run_live_or_paper(
     except (asyncio.TimeoutError, asyncio.CancelledError):
         pass
 
-    _cancel_tasks = [check_task, flat_reconcile_task, sim_task, watchdog_task, time_profit_task, tick_task, heartbeat_task, graceful_task, scale_task]
+    _cancel_tasks = [check_task, flat_reconcile_task, sim_task, watchdog_task, time_profit_task, tick_task, heartbeat_task, graceful_task, scale_task, manual_order_task]
     if relay_task is not None:
         _cancel_tasks.append(relay_task)
     for task in _cancel_tasks:

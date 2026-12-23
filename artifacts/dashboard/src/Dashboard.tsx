@@ -2,10 +2,11 @@ import { useState, useEffect, useCallback, useMemo, Fragment } from "react";
 import OptimizerTab from "./OptimizerTab";
 import RecoveryTab from "./RecoveryTab";
 import RecommendationsTab from "./RecommendationsTab";
+import ManualTradeDialog from "./ManualTradeDialog";
 import LivePanel from "./LivePanel";
 import OpsControl from "./OpsControl";
 import { fmtKyiv, fmtKyivTime } from "./lib/kyivTime";
-import { fetchBots, fetchTrades, fetchStats, fetchDrawdown, fetchOpenTradesCount, startBot, stopBot, killBot, deleteBot, syncBinance, runBacktest, clearTrades, refreshBots, stopAllBots, clearRecoveryChains, healthz, updateConfig, closeAllAndReset, internalMe, internalStatement, internalTopUp, registrationUsers, registrationStats, registrationSetStatus, registrationDeleteUser, registrationSettings, registrationSetGift, internalClientDetail, internalSetBalance, internalSaveKeys, internalDeleteKeys, fetchPositions, fetchIndicators, type PositionView, type ClientDetail, type RegisteredUser, type RegistrationStats, type MarketIndicator, scalePreview, scaleExecute, scaleReducePreview, scaleReduceExecute, type ScaleResult, fetchAutoMode, setAutoMode, type AutoModeState } from "./hooks/useApi";
+import { fetchBots, fetchTrades, fetchStats, fetchDrawdown, fetchOpenTradesCount, startBot, stopBot, killBot, deleteBot, syncBinance, runBacktest, clearTrades, refreshBots, stopAllBots, clearRecoveryChains, healthz, updateConfig, closeAllAndReset, internalMe, internalStatement, internalTopUp, registrationUsers, registrationStats, registrationSetStatus, registrationDeleteUser, registrationSettings, registrationSetGift, internalClientDetail, internalSetBalance, internalSaveKeys, internalDeleteKeys, fetchPositions, fetchIndicators, type PositionView, type ClientDetail, type RegisteredUser, type RegistrationStats, type MarketIndicator, scalePreview, scaleExecute, scaleReducePreview, scaleReduceExecute, type ScaleResult, fetchAutoMode, setAutoMode, type AutoModeState, type FleetMode } from "./hooks/useApi";
 import { Card, CardContent, CardHeader, CardTitle } from "./components/ui/card";
 import { Badge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
@@ -278,7 +279,7 @@ function llmProviderBadges(status: LLMStatus) {
 
 // ── Bot Card ─────────────────────────────────────────────────────────────────
 
-function BotCard({ bot, onToggle, onKill, onSaveConfig, isToggling, onDelete, trades, indicator }: { bot: Bot; onToggle: () => void; onKill: () => void; onSaveConfig: (symbol: string, cfg: Record<string, unknown>) => void; isToggling: boolean; onDelete: (symbol: string) => void; trades: Trade[]; indicator?: MarketIndicator | null }) {
+function BotCard({ bot, onToggle, onKill, onSaveConfig, isToggling, onDelete, trades, indicator, onOpenManual }: { bot: Bot; onToggle: () => void; onKill: () => void; onSaveConfig: (symbol: string, cfg: Record<string, unknown>) => void; isToggling: boolean; onDelete: (symbol: string) => void; trades: Trade[]; indicator?: MarketIndicator | null; onOpenManual?: (symbol: string) => void }) {
   const [showCfg, setShowCfg] = useState(false);
   const [cfg, setCfg] = useState<Record<string, string>>({});
 
@@ -320,7 +321,19 @@ function BotCard({ bot, onToggle, onKill, onSaveConfig, isToggling, onDelete, tr
     <Card className="border border-zinc-800 bg-zinc-900 text-white">
       <CardHeader className="flex flex-col gap-2 space-y-0 p-4 pb-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:p-6 sm:pb-2">
         <div className="flex flex-wrap items-center gap-2">
-          <CardTitle className="text-lg font-bold">{bot.symbol}</CardTitle>
+          <button
+            type="button"
+            onClick={() => onOpenManual?.(bot.symbol)}
+            className="group inline-flex items-center gap-1.5 rounded-md px-1 py-0.5 -mx-1 text-left transition hover:bg-zinc-800"
+            title="Открыть график и ручной одноразовый вход"
+          >
+            <span className="text-lg font-bold leading-none tracking-tight group-hover:text-sky-300">{bot.symbol}</span>
+            {onOpenManual && (
+              <span className="text-[10px] font-semibold uppercase tracking-wide text-zinc-500 group-hover:text-sky-300">
+                график
+              </span>
+            )}
+          </button>
           <Badge variant={bot.mode === "live" ? "destructive" : "secondary"} className="text-xs">
             {bot.mode.toUpperCase()}
           </Badge>
@@ -940,7 +953,7 @@ function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => voi
   );
 }
 
-function TradesTable({ trades }: { trades: Trade[] }) {
+function TradesTable({ trades, onOpenManual }: { trades: Trade[]; onOpenManual?: (symbol: string) => void }) {
   const sumPnl = trades.reduce((acc, t) => acc + (t.pnl ?? 0), 0);
   const sumCommission = trades.reduce((acc, t) => acc + (t.commission ?? 0), 0);
   const sumGross = sumPnl + sumCommission;
@@ -1002,7 +1015,16 @@ function TradesTable({ trades }: { trades: Trade[] }) {
               const cyclePnl = t.cycle_pnl ?? t.pnl;
               return (
               <TableRow key={t.id} className="border-zinc-800 hover:bg-zinc-800/50">
-                <TableCell className="font-semibold text-sm">{t.symbol}</TableCell>
+                <TableCell className="font-semibold text-sm">
+                  <button
+                    type="button"
+                    onClick={() => onOpenManual?.(t.symbol)}
+                    className="rounded px-1 py-0.5 -mx-1 text-left transition hover:bg-zinc-700 hover:text-sky-300"
+                    title="Открыть график и ручной одноразовый вход"
+                  >
+                    {t.symbol}
+                  </button>
+                </TableCell>
                 <TableCell>
                   <Badge variant={t.direction === "LONG" ? "default" : "destructive"} className="text-xs">
                     {t.direction}
@@ -1299,6 +1321,9 @@ export default function Dashboard() {
   // поэтому у LIVE и TESTNET переключатели независимы.
   const [fleetMode, setFleetMode] = useState<AutoModeState | null>(null);
   const [fleetModeBusy, setFleetModeBusy] = useState(false);
+  // Символ, для которого открыт диалог ручной сделки. null — диалог закрыт.
+  // Сам диалог ничего не переоткрывает после TP/SL: это только явное действие.
+  const [manualSymbol, setManualSymbol] = useState<string | null>(null);
   // Inline backtest state
   const [btSymbol, setBtSymbol] = useState("BTCUSDT");
   const [btStartDate, setBtStartDate] = useState("2024-01-01");
@@ -1352,7 +1377,7 @@ export default function Dashboard() {
     return () => clearInterval(id);
   }, [loadFleetMode]);
 
-  const changeFleetMode = useCallback(async (mode: "manual" | "auto") => {
+  const changeFleetMode = useCallback(async (mode: FleetMode) => {
     if (fleetModeBusy || fleetMode?.mode === mode) return;
     setFleetModeBusy(true);
     // Оптимистично подсвечиваем выбранный режим; ответ сервера — источник правды.
@@ -1363,7 +1388,9 @@ export default function Dashboard() {
       setNotice(
         mode === "auto"
           ? "Авто-режим включён: боты с рейтингом 95–100 запускаются, ниже 95 — мягкая остановка."
-          : "Ручной режим включён: автоматика выключена, управляете только вы.",
+          : mode === "manual"
+            ? "Ручной режим включён: автоматические входы бота и relay остановлены. Доступны только разовые ручные заявки из диалога по символу."
+            : "Полуавтоматический режим включён: обычные входы бота по сигналам работают, автоматика флота выключена.",
       );
     } catch (e) {
       setNotice(`Не удалось переключить режим: ${String(e)}`);
@@ -2262,12 +2289,16 @@ export default function Dashboard() {
             <div className="mt-1 text-lg font-bold text-white sm:text-xl">
               {fleetMode?.mode === "auto"
                 ? "Авто: рейтинг управляет флотом"
-                : "Ручной: всё под вашим контролем"}
+                : fleetMode?.mode === "manual"
+                  ? "Ручной: только разовые ручные входы"
+                  : "Полуавтоматический: обычные входы ботов"}
             </div>
             <p className="mt-0.5 max-w-2xl text-xs text-zinc-400 sm:text-sm">
               {fleetMode?.mode === "auto"
                 ? "Бот с рейтингом 95–100 запускается автоматически. Работающий бот с рейтингом ниже 95 (или без рейтинга) мягко останавливается и снова стартует, когда рейтинг вернётся."
-                : "Боты запускаются и останавливаются только вручную. Никакой автоматики — как раньше."}
+                : fleetMode?.mode === "manual"
+                  ? "Автоматические входы ботов по сигналам и relay-входы отключены. Вход возможен только явной разовой заявкой из диалога по клику на символ (карточка бота, «Рекомендации», таблица сделок). TP1 закрывает 100% позиции, после закрытия вход не повторяется; после SL работает обычная reverse-цепочка, expiry и min-profit логика."
+                  : "Прежний ручной режим: боты торгуют по своим сигналам, автоматика флота не запускает и не останавливает ботов."}
             </p>
             <p className="mt-1 truncate text-[11px] text-zinc-500">
               {fleetMode?.last_tick_at
@@ -2277,7 +2308,24 @@ export default function Dashboard() {
                 : "Авто-проверка ещё не запускалась"}
             </p>
           </div>
-          <div className="grid w-full grid-cols-2 gap-2 sm:gap-3 lg:w-[440px]">
+          <div className="grid w-full grid-cols-1 gap-2 sm:grid-cols-3 sm:gap-3 lg:w-[700px]">
+            <button
+              type="button"
+              onClick={() => void changeFleetMode("semi_auto")}
+              disabled={fleetModeBusy || fleetMode?.mode === "semi_auto"}
+              className={`flex flex-col items-start gap-1 rounded-xl border-2 p-3 text-left transition sm:p-4 ${
+                fleetMode?.mode === "semi_auto" || !fleetMode
+                  ? "border-sky-300 bg-sky-400 text-sky-950 shadow-lg"
+                  : "border-zinc-700 bg-zinc-900/60 text-zinc-300 hover:border-sky-500 hover:bg-zinc-800"
+              } ${fleetModeBusy ? "opacity-60" : ""}`}
+            >
+              <span className="flex items-center gap-2 text-sm font-bold sm:text-base">
+                <ShieldCheck className="h-4 w-4 sm:h-5 sm:w-5" /> Полуавтоматический
+              </span>
+              <span className={`text-[11px] ${fleetMode?.mode === "semi_auto" || !fleetMode ? "text-sky-900" : "text-zinc-500"}`}>
+                Сигналы бота · без авто
+              </span>
+            </button>
             <button
               type="button"
               onClick={() => void changeFleetMode("manual")}
@@ -2292,7 +2340,7 @@ export default function Dashboard() {
                 <Hand className="h-4 w-4 sm:h-5 sm:w-5" /> Ручной
               </span>
               <span className={`text-[11px] ${fleetMode?.mode === "manual" ? "text-zinc-600" : "text-zinc-500"}`}>
-                Только ваши кнопки
+                Только разовые заявки
               </span>
             </button>
             <button
@@ -2547,7 +2595,7 @@ export default function Dashboard() {
             ) : (
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2 md:gap-4 xl:grid-cols-4">
                 {bots.map((bot) => (
-                   <BotCard key={bot.symbol} bot={bot} onToggle={() => handleToggle(bot)} onKill={() => handleKill(bot)} onSaveConfig={handleSaveConfig} isToggling={toggling === bot.symbol} onDelete={handleDeleteBot} trades={allTradesRaw} indicator={indicators[bot.symbol] ?? null} />
+                   <BotCard key={bot.symbol} bot={bot} onToggle={() => handleToggle(bot)} onKill={() => handleKill(bot)} onSaveConfig={handleSaveConfig} isToggling={toggling === bot.symbol} onDelete={handleDeleteBot} trades={allTradesRaw} indicator={indicators[bot.symbol] ?? null} onOpenManual={setManualSymbol} />
                 ))}
               </div>
             )}
@@ -2717,7 +2765,7 @@ export default function Dashboard() {
                   )}
                 </CardContent>
               </Card>
-              <TradesTable trades={filteredTrades} />
+              <TradesTable trades={filteredTrades} onOpenManual={setManualSymbol} />
             </TabsContent>
 
             {IS_LIVE && (
@@ -3379,6 +3427,7 @@ export default function Dashboard() {
                 bots={bots}
                 loading={indicatorsLoading}
                 onChanged={() => refreshBots()}
+                onOpenManual={setManualSymbol}
               />
             </TabsContent>
             <TabsContent value="ops" className="mt-4">
@@ -3635,6 +3684,15 @@ export default function Dashboard() {
             </div>
           </div>
         </div>
+      )}
+
+      {manualSymbol && (
+        <ManualTradeDialog
+          symbol={manualSymbol}
+          modeEnabled={fleetMode?.mode === "manual"}
+          onClose={() => setManualSymbol(null)}
+          onOpened={() => { void load(); }}
+        />
       )}
     </div>
   );

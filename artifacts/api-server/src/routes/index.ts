@@ -21,6 +21,8 @@ import liveRouter          from "./live";
 import signalsRouter       from "./signals";
 import internalAccountRouter from "./internal-account";
 import modeRouter from "./mode";
+import manualOrdersRouter from "./manual-orders";
+import marketRouter from "./market";
 
 const router = Router();
 
@@ -47,5 +49,7 @@ router.use("/live",          liveRouter);
 router.use("/signals",       signalsRouter);
 router.use("/internal-account", internalAccountRouter);
 router.use("/mode",            modeRouter);
+router.use("/manual-orders",   manualOrdersRouter);
+router.use("/market",          marketRouter);
 
 export default router;

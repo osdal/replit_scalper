@@ -5,11 +5,20 @@ import { sql } from "drizzle-orm";
 import { BOT_DIR, BOT_ENV } from "../botPaths";
 import { getSymbolIndicators } from "./marketIndicators";
 import { logger } from "./logger";
+import { cancelPendingManualOrders } from "./manualOrders";
 import { requestSoftStop, startBotProcess } from "../routes/bots";
 import { isDailyLossTripped } from "../routes/live";
 
 /**
- * Глобальный режим флота: «Ручной» / «Авто».
+ * Глобальный режим флота: «Ручной» (manual) / «Полуавтоматический» (semi_auto)
+ * / «Авто» (auto).
+ *
+ * Семантика:
+ *  • semi_auto — прежний «Ручной»: обычные входы бота по сигналам работают,
+ *    автоматика флота (авто-старт/стоп по рейтингу) выключена;
+ *  • manual — новый «Ручной»: автоматические входы бота и relay-входы
+ *    запрещены, разрешены только явные одноразовые ручные ордера из диалога;
+ *  • auto — авто-оркестратор по рейтингу 95–100.
  *
  * Флаг хранится per-env в data/auto_mode_<env>.json. У live и testnet отдельные
  * API-контейнеры (свой BOT_ENV и своя БД), поэтому переключатели независимы.
@@ -31,10 +40,16 @@ import { isDailyLossTripped } from "../routes/live";
  *    и разносятся AUTO_MODE_START_DELAY_MS (по умолчанию 10 с).
  */
 
-export type AutoMode = "manual" | "auto";
+export type AutoMode = "semi_auto" | "manual" | "auto";
+
+// Версия схемы файла состояния. v1 (без schema_version) хранил старый
+// «Ручной» как mode="manual" — при чтении он мигрирует в semi_auto, чтобы
+// обновление не включило внезапно новый запретительный manual.
+export const AUTO_MODE_SCHEMA_VERSION = 2;
 
 export interface AutoModeState {
   mode: AutoMode;
+  schema_version: number;
   updated_at: string;
   last_tick_at?: string;
   last_action?: string;
@@ -46,18 +61,48 @@ export function autoModeFile(): string {
   return MODE_FILE;
 }
 
+function normalizeMode(rawMode: unknown, schemaVersion: unknown): AutoMode {
+  const mode = String(rawMode ?? "").trim().toLowerCase();
+  if (mode === "auto") return "auto";
+  if (mode === "semi_auto") return "semi_auto";
+  if (mode === "manual") {
+    // Старый файл без schema_version: mode="manual" означал прежний ручной
+    // (ныне semi_auto). Новый manual пишется только с schema_version >= 2.
+    return Number(schemaVersion) >= AUTO_MODE_SCHEMA_VERSION ? "manual" : "semi_auto";
+  }
+  return "semi_auto";
+}
+
 export function getAutoMode(): AutoModeState {
   try {
-    const raw = JSON.parse(fs.readFileSync(MODE_FILE, "utf8")) as Partial<AutoModeState>;
-    return {
-      mode: raw?.mode === "auto" ? "auto" : "manual",
+    const raw = JSON.parse(fs.readFileSync(MODE_FILE, "utf8")) as Partial<AutoModeState> & {
+      schema_version?: unknown;
+    };
+    const mode = normalizeMode(raw?.mode, raw?.schema_version);
+    const state: AutoModeState = {
+      mode,
+      schema_version: AUTO_MODE_SCHEMA_VERSION,
       updated_at: String(raw?.updated_at ?? ""),
       last_tick_at: raw?.last_tick_at ? String(raw.last_tick_at) : undefined,
       last_action: raw?.last_action ? String(raw.last_action) : undefined,
     };
+    // Один раз фиксируем миграцию/версию на диске (только для валидного файла
+    // с известным режимом, чтобы не перезаписать битый файл наугад).
+    const known = ["auto", "manual", "semi_auto"].includes(
+      String(raw?.mode ?? "").trim().toLowerCase(),
+    );
+    if (known && Number(raw?.schema_version) !== AUTO_MODE_SCHEMA_VERSION) {
+      saveAutoMode(state);
+    }
+    return state;
   } catch {
-    // Файла нет / битый JSON → безопасный ручной режим (никакой автоматики).
-    return { mode: "manual", updated_at: "" };
+    // Файла нет / битый JSON → безопасный полуавтоматический режим: обычная
+    // торговля бота идёт, автоматика флота не запускается.
+    return {
+      mode: "semi_auto",
+      schema_version: AUTO_MODE_SCHEMA_VERSION,
+      updated_at: "",
+    };
   }
 }
 
@@ -77,10 +122,18 @@ export function setAutoMode(mode: AutoMode): AutoModeState {
   const prev = getAutoMode();
   const next: AutoModeState = {
     ...prev,
-    mode: mode === "auto" ? "auto" : "manual",
+    mode: normalizeMode(mode, AUTO_MODE_SCHEMA_VERSION),
+    schema_version: AUTO_MODE_SCHEMA_VERSION,
     updated_at: new Date().toISOString(),
   };
   saveAutoMode(next);
+  // Уходя из ручного режима, отменяем ещё не исполненные ручные заявки —
+  // бот не должен открыть их уже в другом режиме.
+  if (next.mode !== "manual") {
+    void cancelPendingManualOrders("cancelled: global mode changed").catch((e) => {
+      logger.warn({ err: e }, "[auto-mode] failed to cancel pending manual orders");
+    });
+  }
   logger.info({ mode: next.mode, env: BOT_ENV }, "[auto-mode] mode changed");
   return next;
 }
