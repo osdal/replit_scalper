@@ -402,6 +402,9 @@ export interface PositionView {
   exit_time: string | null;
   cycle_pnl: number | null;
   chain_depth: number | null;
+  /** "manual" = позиция открыта ручным ордером. */
+  preset?: string | null;
+  is_manual?: boolean;
   legs: TradeLegView[];
 }
 

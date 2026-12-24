@@ -26,3 +26,30 @@ html {
     font-size: 16px;
   }
 }
+
+/* Развёрнутый график ручного ордера. На телефоне в портретной ориентации
+   поворачиваем оверлей на 90° и растягиваем на весь экран: после поворота
+   телефона график занимает весь ландшафтный экран (ширина > высота). */
+.chart-fullscreen-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background-color: #09090b;
+}
+@media (orientation: portrait) and (pointer: coarse),
+  (orientation: portrait) and (max-width: 767px) {
+  .chart-fullscreen-overlay {
+    inset: auto;
+    left: 50%;
+    top: 50%;
+    width: 100vh;
+    width: 100dvh;
+    height: 100vw;
+    height: 100dvw;
+    transform: translate(-50%, -50%) rotate(90deg);
+    transform-origin: center center;
+  }
+}

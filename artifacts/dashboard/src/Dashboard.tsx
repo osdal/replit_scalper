@@ -103,6 +103,8 @@ interface Trade {
   exit_time: string | null;
   is_open: boolean;
   mode: string;
+  /** Пресет сигнала; "manual" = позиция открыта ручным ордером. */
+  preset?: string | null;
   commission?: number | null;
   status?: string;
   reject_reason?: string | null;
@@ -954,6 +956,7 @@ function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => voi
 }
 
 function TradesTable({ trades, onOpenManual }: { trades: Trade[]; onOpenManual?: (symbol: string) => void }) {
+  const isManualOrder = (t: Trade) => String(t.preset ?? "").trim().toLowerCase() === "manual";
   const sumPnl = trades.reduce((acc, t) => acc + (t.pnl ?? 0), 0);
   const sumCommission = trades.reduce((acc, t) => acc + (t.commission ?? 0), 0);
   const sumGross = sumPnl + sumCommission;
@@ -993,17 +996,17 @@ function TradesTable({ trades, onOpenManual }: { trades: Trade[]; onOpenManual?:
         <span>SL {slCount}</span>
       </div>
       <div className="overflow-auto rounded-lg border border-zinc-800">
-        <Table className="min-w-[1130px]">
+        <Table className="min-w-[1230px]">
           <TableHeader>
             <TableRow className="border-zinc-800 hover:bg-transparent">
-              {["Symbol", "Dir", "Entry", "Exit", "Qty", "Size $", "Gross", "Fees", "Net", "Leg", "Cycle", "Legs", "Reason", "Mode", "Open (Киев)", "Close (Киев)", "Действие"].map((h) => (
-                <TableHead key={h} className="text-zinc-400 text-xs" title={h === "Size $" ? "Стоимость позиции: количество × цена входа" : undefined}>{h}</TableHead>
+              {["Symbol", "Dir", "Entry", "Exit", "Qty", "Size $", "Gross", "Fees", "Net", "Leg", "Cycle", "Legs", "Reason", "Mode", "Тип", "Open (Киев)", "Close (Киев)", "Действие"].map((h) => (
+                <TableHead key={h} className="text-zinc-400 text-xs" title={h === "Size $" ? "Стоимость позиции: количество × цена входа" : h === "Тип" ? "Ручной ордер (preset=manual) или автоматический сигнал" : undefined}>{h}</TableHead>
               ))}
             </TableRow>
           </TableHeader>
           <TableBody>
             {trades.length === 0 && (
-              <TableRow><TableCell colSpan={17} className="text-center text-zinc-500 py-8">No trades</TableCell></TableRow>
+              <TableRow><TableCell colSpan={18} className="text-center text-zinc-500 py-8">No trades</TableCell></TableRow>
             )}
             {trades.map((t) => {
               const gross = grossPnl(t);
@@ -1108,6 +1111,19 @@ function TradesTable({ trades, onOpenManual }: { trades: Trade[]; onOpenManual?:
                   <Badge variant={t.mode === "live" ? "default" : "secondary"} className="text-xs">
                     {t.mode?.toUpperCase() || "—"}
                   </Badge>
+                </TableCell>
+                <TableCell>
+                  {isManualOrder(t) ? (
+                    <Badge
+                      variant="outline"
+                      className="whitespace-nowrap border-amber-500/50 bg-amber-500/15 text-xs text-amber-300"
+                      title="Позиция открыта ручным ордером (preset=manual)"
+                    >
+                      Ручной ордер
+                    </Badge>
+                  ) : (
+                    <span className="text-xs text-zinc-500">{t.preset || "—"}</span>
+                  )}
                 </TableCell>
                 <TableCell className="text-zinc-400 text-xs">{fmtTime(t.entry_time)}</TableCell>
                 <TableCell className="text-zinc-400 text-xs">{fmtTime(t.exit_time)}</TableCell>
@@ -2151,12 +2167,15 @@ export default function Dashboard() {
     try {
       const headers = [
         "ID", "Symbol", "Direction", "Entry Price", "Exit Price",
-        "Quantity", "PnL", "Exit Reason", "Entry Time", "Exit Time", "Mode"
+        "Quantity", "PnL", "Exit Reason", "Entry Time", "Exit Time", "Mode",
+        "Preset", "Manual Order"
       ];
       const rows = filteredTrades.map(t => [
         t.id, t.symbol, t.direction, t.entry_price,
         t.exit_price || "", t.qty, t.pnl || "",
-        t.exit_reason || "", t.entry_time, t.exit_time || "", t.mode
+        t.exit_reason || "", t.entry_time, t.exit_time || "", t.mode,
+        t.preset || "",
+        String(t.preset ?? "").trim().toLowerCase() === "manual" ? "YES" : "NO"
       ]);
       const csv = [
         headers.join(","),
@@ -3594,6 +3613,7 @@ export default function Dashboard() {
                       <tr>
                         <th className="px-3 py-2 text-left text-xs text-zinc-500">Пара</th>
                         <th className="px-3 py-2 text-left text-xs text-zinc-500">Направление</th>
+                        <th className="px-3 py-2 text-left text-xs text-zinc-500">Тип</th>
                         <th className="px-3 py-2 text-right text-xs text-zinc-500">Вход</th>
                         <th className="px-3 py-2 text-right text-xs text-zinc-500">PnL</th>
                         <th className="px-3 py-2 text-center text-xs text-zinc-500">Ног</th>
@@ -3611,6 +3631,15 @@ export default function Dashboard() {
                             <td className={`px-3 py-2 text-xs ${p.direction === "LONG" ? "text-emerald-300" : "text-red-300"}`}>
                               {p.direction}{p.is_open ? " • открыта" : ""}
                             </td>
+                            <td className="px-3 py-2 text-xs">
+                              {p.is_manual || String(p.preset ?? "").trim().toLowerCase() === "manual" ? (
+                                <Badge variant="outline" className="whitespace-nowrap border-amber-500/50 bg-amber-500/15 text-[10px] text-amber-300" title="Позиция открыта ручным ордером">
+                                  Ручной ордер
+                                </Badge>
+                              ) : (
+                                <span className="text-zinc-500">{p.preset || "—"}</span>
+                              )}
+                            </td>
                             <td className="px-3 py-2 text-xs text-right font-mono text-zinc-300">{fmt(p.entry_price, 6)}</td>
                             <td className={`px-3 py-2 text-xs text-right font-mono ${(p.cycle_pnl ?? p.pnl ?? 0) >= 0 ? "text-emerald-300" : "text-red-300"}`}>
                               {fmt(p.cycle_pnl ?? p.pnl, 4)}
@@ -3620,7 +3649,7 @@ export default function Dashboard() {
                           </tr>
                           {expandedPosition === p.id && (
                             <tr className="border-b border-zinc-800/50 bg-zinc-900/60">
-                              <td colSpan={6} className="px-3 py-2">
+                              <td colSpan={7} className="px-3 py-2">
                                 <div className="space-y-1">
                                   {p.legs.map(leg => (
                                     <div key={leg.id} className="flex items-center justify-between gap-2 rounded bg-zinc-950 px-2 py-1.5 text-xs">
@@ -3642,7 +3671,7 @@ export default function Dashboard() {
                         </Fragment>
                       ))}
                       {clientPositions.length === 0 && (
-                        <tr><td colSpan={6} className="px-3 py-4 text-center text-xs text-zinc-500">Позиций нет</td></tr>
+                        <tr><td colSpan={7} className="px-3 py-4 text-center text-xs text-zinc-500">Позиций нет</td></tr>
                       )}
                     </tbody>
                   </table>

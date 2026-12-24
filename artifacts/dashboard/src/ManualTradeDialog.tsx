@@ -88,7 +88,7 @@ const PRICE_BOTTOM = 286;
 const VOL_TOP = 306;
 const VOL_BOTTOM = 378;
 
-function CandleChart({ candles, slPrice, tpPrice }: { candles: MarketCandle[]; slPrice?: number | null; tpPrice?: number | null }) {
+function CandleChart({ candles, slPrice, tpPrice, fullscreen }: { candles: MarketCandle[]; slPrice?: number | null; tpPrice?: number | null; fullscreen?: boolean }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
 
@@ -148,7 +148,7 @@ function CandleChart({ candles, slPrice, tpPrice }: { candles: MarketCandle[]; s
 
   if (!geom || visible.length === 0) {
     return (
-      <div className="flex h-[300px] items-center justify-center rounded-lg border border-zinc-800 bg-zinc-950 text-sm text-zinc-500">
+      <div className={fullscreen ? "flex min-h-0 flex-1 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-950 text-sm text-zinc-500" : "flex h-[300px] items-center justify-center rounded-lg border border-zinc-800 bg-zinc-950 text-sm text-zinc-500"}>
         Нет свечей для отображения
       </div>
     );
@@ -179,7 +179,7 @@ function CandleChart({ candles, slPrice, tpPrice }: { candles: MarketCandle[]; s
   const active = hoverIdx != null ? visible[hoverIdx] : visible[visible.length - 1];
 
   return (
-    <div>
+    <div className={fullscreen ? "flex min-h-0 flex-1 flex-col" : undefined}>
       <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-zinc-400">
         <span className="inline-flex items-center gap-1"><span className="inline-block h-0.5 w-4 bg-sky-400" />EMA20</span>
         <span className="inline-flex items-center gap-1"><span className="inline-block h-0.5 w-4 bg-fuchsia-400" />EMA50</span>
@@ -196,11 +196,12 @@ function CandleChart({ candles, slPrice, tpPrice }: { candles: MarketCandle[]; s
           ) : "—"}
         </span>
       </div>
-      <div className="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950">
+      <div className={fullscreen ? "min-h-0 flex-1 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950" : "overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950"}>
         <svg
           ref={svgRef}
           viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
-          className="h-auto w-full touch-none select-none"
+          preserveAspectRatio={fullscreen ? "none" : "xMidYMid meet"}
+          className={fullscreen ? "h-full w-full touch-none select-none" : "h-auto w-full touch-none select-none"}
           onMouseMove={onMove}
           onMouseLeave={() => setHoverIdx(null)}
         >
@@ -482,7 +483,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
     : null;
 
   const chartSection = (
-    <>
+    <div className={chartFullscreen ? "flex min-h-0 flex-1 flex-col gap-2" : "contents"}>
       <div className="flex flex-wrap items-center gap-2">
         <div className="flex overflow-hidden rounded-lg border border-zinc-700">
           {TIMEFRAMES.map((tf) => (
@@ -531,7 +532,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
       </div>
 
       {loading && candles.length === 0 ? (
-        <div className="flex h-[300px] items-center justify-center rounded-lg border border-zinc-800 bg-zinc-950 text-sm text-zinc-500">
+        <div className={chartFullscreen ? "flex min-h-0 flex-1 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-950 text-sm text-zinc-500" : "flex h-[300px] items-center justify-center rounded-lg border border-zinc-800 bg-zinc-950 text-sm text-zinc-500"}>
           <RefreshCw className="mr-2 h-4 w-4 animate-spin" /> Загрузка свечей…
         </div>
       ) : loadError ? (
@@ -539,9 +540,9 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
           Не удалось загрузить свечи: {loadError}
         </div>
       ) : (
-        <CandleChart candles={candles} slPrice={slPrice} tpPrice={tpPrice} />
+        <CandleChart candles={candles} slPrice={slPrice} tpPrice={tpPrice} fullscreen={chartFullscreen} />
       )}
-    </>
+    </div>
   );
   return (
     <div
@@ -584,7 +585,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
           )}
 
           {chartFullscreen ? (
-            <div className="fixed inset-0 z-[70] bg-zinc-950">
+            <div className="chart-fullscreen-overlay">
               {chartSection}
             </div>
           ) : (

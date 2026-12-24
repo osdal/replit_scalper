@@ -238,6 +238,8 @@ router.get("/positions", async (req, res) => {
         exit_time: t.exit_time,
         cycle_pnl: t.cycle_pnl == null ? null : Number(t.cycle_pnl),
         chain_depth: t.chain_depth == null ? null : Number(t.chain_depth),
+        preset: t.preset ?? null,
+        is_manual: String(t.preset ?? "").trim().toLowerCase() === "manual",
         legs: list,
       };
     });
@@ -504,13 +506,16 @@ router.get("/export", async (_req, res) => {
 
     const headers = [
       "ID", "Symbol", "Direction", "Entry Price", "Exit Price",
-      "Quantity", "PnL", "Exit Reason", "Entry Time", "Exit Time", "Mode"
+      "Quantity", "PnL", "Exit Reason", "Entry Time", "Exit Time", "Mode",
+      "Preset", "Manual Order"
     ];
 
     const rows = trades.map(t => [
       t.id, t.symbol, t.direction, t.entry_price,
       t.exit_price || "", t.qty, t.pnl || "",
-      t.exit_reason || "", t.entry_time, t.exit_time || "", t.mode
+      t.exit_reason || "", t.entry_time, t.exit_time || "", t.mode,
+      t.preset || "",
+      String(t.preset ?? "").trim().toLowerCase() === "manual" ? "YES" : "NO"
     ]);
 
     const csv = [
