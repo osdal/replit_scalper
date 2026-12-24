@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { db, botsTable, manualOrdersTable } from "@workspace/db";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { getAutoMode } from "../lib/autoMode";
 import { ensureManualOrdersTable } from "../lib/manualOrders";
 import { startBotProcess } from "./bots";
@@ -32,7 +32,10 @@ function serializeOrder(row: typeof manualOrdersTable.$inferSelect) {
     volume_usd: row.volume_usd,
     sl_pct: row.sl_pct,
     tp_pct: row.tp_pct,
+    order_type: (row.order_type || "market").toLowerCase(),
+    limit_price: row.limit_price ?? null,
     status: row.status,
+    cancel_requested: Boolean(row.cancel_requested),
     note: row.note,
     result,
     created_at: row.created_at,
@@ -79,6 +82,18 @@ router.post("/", async (req, res) => {
     if (!Number.isFinite(tpPct) || tpPct <= 0 || tpPct >= 100) {
       return res.status(400).json({ ok: false, error: "tp_pct must be in (0, 100)" });
     }
+    const orderTypeRaw = String(b.order_type ?? b.type ?? "market").trim().toLowerCase();
+    if (orderTypeRaw !== "market" && orderTypeRaw !== "limit") {
+      return res.status(400).json({ ok: false, error: 'order_type must be "market" or "limit"' });
+    }
+    const orderType = orderTypeRaw;
+    let limitPrice: number | null = null;
+    if (orderType === "limit") {
+      limitPrice = parseNum(b.limit_price ?? b.price);
+      if (!Number.isFinite(limitPrice) || limitPrice <= 0) {
+        return res.status(400).json({ ok: false, error: "limit_price must be > 0 for limit order" });
+      }
+    }
 
     const [bot] = await db
       .select({ symbol: botsTable.symbol })
@@ -112,6 +127,8 @@ router.post("/", async (req, res) => {
         volume_usd: volumeUsd,
         sl_pct: slPct,
         tp_pct: tpPct,
+        order_type: orderType,
+        limit_price: limitPrice,
         status: "pending",
         created_at: now,
       })
@@ -131,7 +148,7 @@ router.post("/", async (req, res) => {
       });
     }
     logger.info(
-      { orderId: row.id, symbol, side, volumeUsd, slPct, tpPct },
+      { orderId: row.id, symbol, side, volumeUsd, slPct, tpPct, orderType, limitPrice },
       "[manual-orders] queued",
     );
     return res.status(201).json({ ok: true, order: serializeOrder(row) });
@@ -201,18 +218,29 @@ router.post("/claim", async (req, res) => {
     const claimToken = String(
       req.body?.claim_token ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`,
     ).slice(0, 120);
+    const supportsLimit = req.body?.supports_limit === true;
+    const [candidate] = await db
+      .select()
+      .from(manualOrdersTable)
+      .where(and(
+        eq(manualOrdersTable.status, "pending"),
+        eq(manualOrdersTable.symbol, symbol),
+      ))
+      .orderBy(manualOrdersTable.id)
+      .limit(1);
+    if (!candidate) return res.json({ ok: true, order: null });
+    // Старый бот (без поддержки лимитов) не должен забрать limit-заявку и
+    // исполнить её как рыночную. Она ждёт в pending обновлённый процесс.
+    if ((candidate.order_type || "market").toLowerCase() === "limit" && !supportsLimit) {
+      return res.json({ ok: true, order: null });
+    }
     const now = new Date().toISOString();
     const claimed = await db
       .update(manualOrdersTable)
       .set({ status: "claimed", claim_token: claimToken, claimed_at: now })
       .where(and(
+        eq(manualOrdersTable.id, candidate.id),
         eq(manualOrdersTable.status, "pending"),
-        eq(manualOrdersTable.symbol, symbol),
-        sql`${manualOrdersTable.id} = (
-          SELECT id FROM manual_orders
-           WHERE status = 'pending' AND symbol = ${symbol}
-           ORDER BY id ASC LIMIT 1
-        )`,
       ))
       .returning();
     const row = claimed[0];
@@ -223,6 +251,111 @@ router.post("/claim", async (req, res) => {
     });
   } catch (e: any) {
     logger.warn({ err: e?.message || String(e) }, "[manual-orders] claim failed");
+    return res.status(500).json({ ok: false, error: e?.message || "failed" });
+  }
+});
+
+/**
+ * POST /api/manual-orders/:id/cancel
+ * Пользовательская отмена заявки из диалога.
+ *  • pending  — сразу cancelled (бот её ещё не забрал);
+ *  • claimed  — выставляем cancel_requested=1, бот-poll снимет биржевой лимит
+ *               и сам зафиксирует cancelled через ack;
+ *  • финальные статусы — 409.
+ */
+router.post("/:id/cancel", async (req, res) => {
+  try {
+    await ensureManualOrdersTable();
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id) || id <= 0) {
+      return res.status(400).json({ ok: false, error: "invalid id" });
+    }
+    const [row] = await db
+      .select()
+      .from(manualOrdersTable)
+      .where(eq(manualOrdersTable.id, Math.trunc(id)))
+      .limit(1);
+    if (!row) return res.status(404).json({ ok: false, error: "not found" });
+    if (row.status === "pending") {
+      const now = new Date().toISOString();
+      const [updated] = await db
+        .update(manualOrdersTable)
+        .set({
+          status: "cancelled",
+          note: row.note ?? "cancelled by user",
+          processed_at: now,
+        })
+        .where(and(eq(manualOrdersTable.id, row.id), eq(manualOrdersTable.status, "pending")))
+        .returning();
+      if (!updated) {
+        return res.status(409).json({ ok: false, error: "order state changed, retry" });
+      }
+      return res.json({ ok: true, order: serializeOrder(updated) });
+    }
+    if (row.status === "claimed") {
+      const [updated] = await db
+        .update(manualOrdersTable)
+        .set({
+          cancel_requested: 1,
+          note: row.note ?? "cancel requested by user",
+        })
+        .where(eq(manualOrdersTable.id, row.id))
+        .returning();
+      return res.json({ ok: true, order: serializeOrder(updated), cancelling: true });
+    }
+    return res.status(409).json({ ok: false, error: `order already ${row.status}` });
+  } catch (e: any) {
+    logger.warn({ err: e?.message || String(e) }, "[manual-orders] cancel failed");
+    return res.status(500).json({ ok: false, error: e?.message || "failed" });
+  }
+});
+
+/**
+ * POST /api/manual-orders/:id/progress  { claim_token, result?, note? }
+ * Промежуточное состояние от бота (например, лимитный ордер уже на бирже).
+ * Возвращает cancel_requested, чтобы бот мог отреагировать на отмену сразу.
+ */
+router.post("/:id/progress", async (req, res) => {
+  try {
+    await ensureManualOrdersTable();
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id) || id <= 0) {
+      return res.status(400).json({ ok: false, error: "invalid id" });
+    }
+    const claimToken = String(req.body?.claim_token ?? "").trim();
+    if (!claimToken) {
+      return res.status(400).json({ ok: false, error: "claim_token required" });
+    }
+    const updates: Record<string, unknown> = {};
+    if (req.body?.result !== undefined) {
+      updates.result = JSON.stringify(req.body.result);
+    }
+    if (req.body?.note !== undefined && req.body?.note !== null) {
+      updates.note = String(req.body.note).slice(0, 1000);
+    }
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).json({ ok: false, error: "result or note required" });
+    }
+    const updated = await db
+      .update(manualOrdersTable)
+      .set(updates)
+      .where(and(
+        eq(manualOrdersTable.id, Math.trunc(id)),
+        eq(manualOrdersTable.claim_token, claimToken),
+        eq(manualOrdersTable.status, "claimed"),
+      ))
+      .returning();
+    if (!updated.length) {
+      return res.status(409).json({ ok: false, error: "order not claimed by this token" });
+    }
+    return res.json({
+      ok: true,
+      updated: true,
+      cancel_requested: Boolean(updated[0].cancel_requested),
+      order: serializeOrder(updated[0]),
+    });
+  } catch (e: any) {
+    logger.warn({ err: e?.message || String(e) }, "[manual-orders] progress failed");
     return res.status(500).json({ ok: false, error: e?.message || "failed" });
   }
 });

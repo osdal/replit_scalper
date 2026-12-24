@@ -13,6 +13,7 @@ import {
 import { Button } from "./components/ui/button";
 import { Badge } from "./components/ui/badge";
 import {
+  cancelManualOrder,
   createManualOrder,
   fetchBot,
   fetchManualOrder,
@@ -21,6 +22,7 @@ import {
   fetchTrades,
   type ManualOrder,
   type ManualOrderSide,
+  type ManualOrderType,
   type MarketCandle,
   type MarketCandlesResponse,
   type MarketTimeframe,
@@ -175,12 +177,14 @@ function CandleChart({
   slPrice,
   tpPrice,
   currentPrice,
+  limitPrice,
   fullscreen,
 }: {
   candles: MarketCandle[];
   slPrice?: number | null;
   tpPrice?: number | null;
   currentPrice?: number | null;
+  limitPrice?: number | null;
   fullscreen?: boolean;
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
@@ -213,6 +217,10 @@ function CandleChart({
       lo = Math.min(lo, currentPrice);
       hi = Math.max(hi, currentPrice);
     }
+    if (limitPrice != null && Number.isFinite(limitPrice)) {
+      lo = Math.min(lo, limitPrice);
+      hi = Math.max(hi, limitPrice);
+    }
     if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) {
       lo = Math.min(...visible.map((c) => c.low));
       hi = Math.max(...visible.map((c) => c.high));
@@ -230,7 +238,7 @@ function CandleChart({
     const volMax = maxVol > 0 ? maxVol : 1;
     const vy = (vol: number) => VOL_BOTTOM - (vol / volMax) * (VOL_BOTTOM - VOL_TOP);
     return { plotL, plotR, plotW, yMin, yMax, step, x, y, vy };
-  }, [visible, slPrice, tpPrice, currentPrice]);
+  }, [visible, slPrice, tpPrice, currentPrice, limitPrice]);
 
   const clearHover = () => {
     setHoverIdx(null);
@@ -329,6 +337,12 @@ function CandleChart({
   const currentTagH = 18;
   const currentTagY = currentY != null
     ? Math.max(PRICE_TOP, Math.min(currentY - currentTagH / 2, PRICE_BOTTOM - currentTagH))
+    : null;
+  const limitY = limitPrice != null && Number.isFinite(limitPrice) ? geom.y(limitPrice) : null;
+  const limitTagW = 102;
+  const limitTagH = 16;
+  const limitTagY = limitY != null
+    ? Math.max(PRICE_TOP, Math.min(limitY - limitTagH / 2, PRICE_BOTTOM - limitTagH))
     : null;
 
   return (
@@ -509,6 +523,41 @@ function CandleChart({
               strokeWidth={1}
             />
           )}
+          {limitY != null && limitPrice != null && limitPrice >= geom.yMin && limitPrice <= geom.yMax && (
+            <g>
+              <line
+                x1={geom.plotL}
+                x2={geom.plotR}
+                y1={limitY}
+                y2={limitY}
+                stroke="#fbbf24"
+                strokeDasharray="5 3"
+                strokeWidth={1.2}
+              />
+              <rect
+                x={geom.plotL + 2}
+                y={limitTagY ?? limitY}
+                width={limitTagW}
+                height={limitTagH}
+                rx={3}
+                fill="#fbbf24"
+                stroke="#09090b"
+                strokeWidth={0.8}
+              />
+              <text
+                x={geom.plotL + 2 + limitTagW / 2}
+                y={(limitTagY ?? limitY) + 11.5}
+                textAnchor="middle"
+                fontSize="9.5"
+                fontWeight="700"
+                fill="#09090b"
+                fontFamily="monospace"
+              >
+                {`LIMIT ${fmtPrice(limitPrice)}`}
+              </text>
+            </g>
+          )}
+
           {hoverY != null && hoverPrice != null && (
             <g>
               <line
@@ -587,10 +636,13 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   const reqSeq = useRef(0);
 
   const [side, setSide] = useState<ManualOrderSide>("LONG");
+  const [orderType, setOrderType] = useState<ManualOrderType>("market");
+  const [limitPrice, setLimitPrice] = useState("");
   const [volume, setVolume] = useState(String(DEFAULT_VOLUME_USD));
   const [slPct, setSlPct] = useState(String(DEFAULT_SL_PCT));
   const [tpPct, setTpPct] = useState(String(DEFAULT_TP_PCT));
   const [submitting, setSubmitting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [order, setOrder] = useState<ManualOrder | null>(null);
   const [activeTrade, setActiveTrade] = useState<OpenTradeRow | null>(null);
@@ -736,14 +788,20 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   const volumeNum = parsePositive(volume);
   const slNum = parsePositive(slPct);
   const tpNum = parsePositive(tpPct);
+  const limitNum = orderType === "limit" ? parsePositive(limitPrice) : null;
+  const limitValid = orderType !== "limit" || limitNum != null;
+  const priceBasis = orderType === "limit" ? limitNum : currentPrice;
+  const limitCrossing = orderType === "limit" && limitNum != null && currentPrice != null
+    && (side === "LONG" ? limitNum >= currentPrice : limitNum <= currentPrice);
   const lossUsd = volumeNum != null && slNum != null ? (volumeNum * slNum) / 100 : null;
   const profitUsd = volumeNum != null && tpNum != null ? (volumeNum * tpNum) / 100 : null;
   // Предпросмотр уровней по форме (для полей ввода и когда позиции нет).
-  const slPrice = currentPrice != null && slNum != null
-    ? side === "LONG" ? currentPrice * (1 - slNum / 100) : currentPrice * (1 + slNum / 100)
+  // Для лимита считаем от цены лимита — после исполнения бот пересчитает от fill.
+  const slPrice = priceBasis != null && slNum != null
+    ? side === "LONG" ? priceBasis * (1 - slNum / 100) : priceBasis * (1 + slNum / 100)
     : null;
-  const tpPrice = currentPrice != null && tpNum != null
-    ? side === "LONG" ? currentPrice * (1 + tpNum / 100) : currentPrice * (1 - tpNum / 100)
+  const tpPrice = priceBasis != null && tpNum != null
+    ? side === "LONG" ? priceBasis * (1 + tpNum / 100) : priceBasis * (1 - tpNum / 100)
     : null;
 
   // Для графика при открытой позиции берём реальные уровни активной ноги из
@@ -769,7 +827,12 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
     : side;
 
   const orderBusy = order != null && (order.status === "pending" || order.status === "claimed");
+  const clearOrderIfIdle = () => {
+    if (!orderBusy) setOrder(null);
+    setSubmitError(null);
+  };
   const formValid = modeEnabled && volumeNum != null && slNum != null && tpNum != null
+    && limitValid
     && volumeNum > 0 && slNum > 0 && slNum < 100 && tpNum > 0 && tpNum < 100
     && !submitting && !orderBusy;
 
@@ -823,6 +886,10 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
         volume_usd: Number(volumeNum),
         sl_pct: Number(slNum),
         tp_pct: Number(tpNum),
+        order_type: orderType,
+        ...(orderType === "limit" && limitNum != null
+          ? { limit_price: Number(limitNum) }
+          : {}),
       });
       setOrder(r.order);
     } catch (e) {
@@ -832,13 +899,33 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
     }
   };
 
+  const cancelOrder = async () => {
+    if (!order || (order.status !== "pending" && order.status !== "claimed")) return;
+    setSubmitError(null);
+    setCancelling(true);
+    try {
+      const r = await cancelManualOrder(order.id);
+      setOrder(r.order);
+    } catch (e) {
+      setSubmitError(friendlyError(e));
+    } finally {
+      setCancelling(false);
+    }
+  };
+
   const statusBadge = (() => {
     if (!order) return null;
+    const stage = order.result && typeof order.result === "object"
+      ? (order.result as Record<string, unknown>).stage
+      : null;
     switch (order.status) {
       case "pending":
         return <Badge variant="secondary" className="text-xs">⏳ В очереди — ждёт бота</Badge>;
       case "claimed":
-        return <Badge variant="secondary" className="text-xs">⚙️ Бот забирает ордер…</Badge>;
+        if (stage === "limit_placed") {
+          return <Badge variant="secondary" className="text-xs">⏳ Лимит на бирже — ждём исполнения</Badge>;
+        }
+        return <Badge variant="secondary" className="text-xs">⚙️ Бот исполняет заявку…</Badge>;
       case "done":
         return <Badge className="border-emerald-500/40 bg-emerald-600/20 text-xs text-emerald-300">✓ Позиция открыта</Badge>;
       case "failed":
@@ -853,6 +940,12 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   const orderResult = order?.result && typeof order.result === "object"
     ? order.result as Record<string, unknown>
     : null;
+  const canCancelOrder = order != null && (
+    order.status === "pending"
+    || (order.status === "claimed" && (
+      order.order_type === "limit" || orderResult?.stage === "limit_placed"
+    ))
+  );
 
   const chartSection = (
     <div className={chartFullscreen ? "flex min-h-0 flex-1 flex-col gap-2" : "contents"}>
@@ -957,6 +1050,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
             slPrice={chartSlPrice}
             tpPrice={chartTpPrice}
             currentPrice={currentPrice}
+            limitPrice={orderType === "limit" ? limitNum : null}
             fullscreen={chartFullscreen}
           />
         </>
@@ -1042,6 +1136,89 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
             <div className="grid gap-4 lg:grid-cols-2">
               <div className="space-y-3">
                 <div>
+                  <div className="mb-1.5 text-xs font-semibold text-zinc-400">Тип ордера</div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => { setOrderType("market"); clearOrderIfIdle(); }}
+                      className={`rounded-lg border-2 px-3 py-2 text-sm font-semibold transition ${
+                        orderType === "market"
+                          ? "border-sky-400 bg-sky-500/20 text-sky-200"
+                          : "border-zinc-700 bg-zinc-900 text-zinc-400 hover:border-sky-600"
+                      }`}
+                    >
+                      Рынок
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOrderType("limit");
+                        if (limitPrice.trim() === "" && currentPrice != null) {
+                          setLimitPrice(fmtPrice(currentPrice));
+                        }
+                        clearOrderIfIdle();
+                      }}
+                      className={`rounded-lg border-2 px-3 py-2 text-sm font-semibold transition ${
+                        orderType === "limit"
+                          ? "border-amber-400 bg-amber-500/20 text-amber-200"
+                          : "border-zinc-700 bg-zinc-900 text-zinc-400 hover:border-amber-600"
+                      }`}
+                    >
+                      Лимит
+                    </button>
+                  </div>
+                  {orderType === "limit" && (
+                    <div className="mt-2">
+                      <label className="mb-1 block text-xs font-semibold text-zinc-400" htmlFor="manual-limit-price">
+                        Цена лимита (USDT)
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <input
+                          id="manual-limit-price"
+                          type="number"
+                          inputMode="decimal"
+                          min="0"
+                          step="any"
+                          value={limitPrice}
+                          onChange={(e) => { setLimitPrice(e.target.value); clearOrderIfIdle(); }}
+                          onBlur={() => {
+                            const n = parsePositive(limitPrice);
+                            if (n != null) setLimitPrice(fmtPrice(n));
+                          }}
+                          className="w-full rounded-md border border-amber-700/70 bg-zinc-900 px-3 py-2 font-mono text-sm text-amber-100 focus:border-amber-400 focus:outline-none"
+                        />
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            if (currentPrice != null) setLimitPrice(fmtPrice(currentPrice));
+                            clearOrderIfIdle();
+                          }}
+                          disabled={currentPrice == null}
+                          className="border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+                          title="Подставить текущую цену"
+                        >
+                          Текущая
+                        </Button>
+                      </div>
+                      {limitNum != null && (
+                        <div className="mt-1 text-[11px] font-mono text-amber-300">
+                          {`Лимит: $${fmtPrice(limitNum)}`}
+                        </div>
+                      )}
+                      {limitCrossing && (
+                        <div className="mt-1 text-[11px] text-amber-300">
+                          {side === "LONG"
+                            ? "Лимит на уровне/выше рынка — исполнится сразу как рыночный."
+                            : "Лимит на уровне/ниже рынка — исполнится сразу как рыночный."}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div>
                   <div className="mb-1.5 text-xs font-semibold text-zinc-400">Направление</div>
                   <div className="grid grid-cols-2 gap-2">
                     <button
@@ -1081,7 +1258,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                       min="0"
                       step="10"
                       value={volume}
-                      onChange={(e) => { setVolume(e.target.value); setOrder(null); setSubmitError(null); }}
+                      onChange={(e) => { setVolume(e.target.value); clearOrderIfIdle(); }}
                       onBlur={() => {
                         const n = parsePositive(volume);
                         setVolume(String(n != null ? Number(n.toFixed(2)) : DEFAULT_VOLUME_USD));
@@ -1095,7 +1272,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                       <button
                         key={v}
                         type="button"
-                        onClick={() => { setVolume(String(v)); setOrder(null); setSubmitError(null); }}
+                        onClick={() => { setVolume(String(v)); clearOrderIfIdle(); }}
                         className="rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-300 hover:bg-zinc-800"
                       >
                         ${v}
@@ -1119,7 +1296,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                       max="100"
                       step="0.1"
                       value={slPct}
-                      onChange={(e) => { setSlPct(e.target.value); setOrder(null); setSubmitError(null); }}
+                      onChange={(e) => { setSlPct(e.target.value); clearOrderIfIdle(); }}
                       onBlur={commitSl}
                       className="w-full rounded-md border border-red-800/70 bg-zinc-900 px-3 py-2 font-mono text-sm text-red-200 focus:border-red-500 focus:outline-none"
                     />
@@ -1141,7 +1318,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                       max="100"
                       step="0.1"
                       value={tpPct}
-                      onChange={(e) => { setTpPct(e.target.value); setOrder(null); setSubmitError(null); }}
+                      onChange={(e) => { setTpPct(e.target.value); clearOrderIfIdle(); }}
                       onBlur={commitTp}
                       className="w-full rounded-md border border-emerald-800/70 bg-zinc-900 px-3 py-2 font-mono text-sm text-emerald-200 focus:border-emerald-500 focus:outline-none"
                     />
@@ -1169,7 +1346,9 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                     </span>
                   </div>
                   <div className="text-[11px] text-zinc-500">
-                    Расчёт от текущей цены; фактический вход — по рынку, SL/TP пересчитываются от цены исполнения.
+                    {orderType === "limit"
+                      ? "Предпросмотр от цены лимита; после исполнения SL/TP пересчитываются от фактической цены входа."
+                      : "Расчёт от текущей цены; фактический вход — по рынку, SL/TP пересчитываются от цены исполнения."}
                   </div>
                 </div>
               </div>
@@ -1177,9 +1356,9 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
 
             <div className="mt-4 flex flex-col gap-2 border-t border-zinc-800 pt-3 sm:flex-row sm:items-center sm:justify-between">
               <p className="text-[11px] text-zinc-500">
-                Вход одноразовый: TP1 закрывает 100% позиции. После SL дальше работает обычная
-                reverse-цепочка, expiry и min-profit логика бота. После закрытия вход не
-                переоткрывается автоматически.
+                {orderType === "limit"
+                  ? "Лимит встанет на бирже по указанной цене и будет ждать исполнения или отмены. Вход одноразовый: после исполнения TP1 закрывает 100% позиции, далее работает обычная логика бота; после закрытия вход не переоткрывается."
+                  : "Вход одноразовый: TP1 закрывает 100% позиции. После SL дальше работает обычная reverse-цепочка, expiry и min-profit логика бота. После закрытия вход не переоткрывается автоматически."}
               </p>
               <Button
                 size="sm"
@@ -1187,8 +1366,24 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                 disabled={!formValid}
                 className={side === "LONG" ? "bg-emerald-600 text-white hover:bg-emerald-500" : "bg-red-600 text-white hover:bg-red-500"}
               >
-                {submitting || orderBusy ? <RefreshCw className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : null}
-                {submitting || orderBusy ? "Отправка…" : side === "LONG" ? `Открыть LONG · $${volumeNum ?? "—"}` : `Открыть SHORT · $${volumeNum ?? "—"}`}
+                {(submitting || (orderBusy && orderResult?.stage !== "limit_placed"))
+                  ? <RefreshCw className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                  : null}
+                {submitting
+                  ? "Отправка…"
+                  : orderBusy
+                    ? (order?.status === "pending"
+                        ? "Ожидание бота…"
+                        : orderResult?.stage === "limit_placed"
+                          ? "Лимит на бирже…"
+                          : "Отправка…")
+                    : orderType === "limit"
+                      ? side === "LONG"
+                        ? `Лимит LONG · $${volumeNum ?? "—"}`
+                        : `Лимит SHORT · $${volumeNum ?? "—"}`
+                      : side === "LONG"
+                        ? `Открыть LONG · $${volumeNum ?? "—"}`
+                        : `Открыть SHORT · $${volumeNum ?? "—"}`}
               </Button>
             </div>
 
@@ -1210,9 +1405,37 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                   {statusBadge}
                   <span className="font-mono text-zinc-400">заявка #{order.id}</span>
                   <span className="text-zinc-400">
-                    {order.side} · ${order.volume_usd} · SL {order.sl_pct}% · TP {order.tp_pct}%
+                    {(order.order_type || "market") === "limit" ? "LIMIT" : "MARKET"}
+                    {order.limit_price != null ? ` @ $${fmtPrice(order.limit_price)}` : ""}
+                    {" · "}{order.side} · ${order.volume_usd} · SL {order.sl_pct}% · TP {order.tp_pct}%
                   </span>
+                  {canCancelOrder && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void cancelOrder()}
+                      disabled={cancelling || Boolean(order.cancel_requested)}
+                      className="ml-auto h-7 border-red-700/70 px-2 text-[11px] text-red-300 hover:bg-red-950/40"
+                    >
+                      {cancelling || order.cancel_requested
+                        ? <RefreshCw className="mr-1 h-3 w-3 animate-spin" />
+                        : <X className="mr-1 h-3 w-3" />}
+                      {order.cancel_requested ? "Отмена…" : "Отменить заявку"}
+                    </Button>
+                  )}
                 </div>
+                {order.cancel_requested && order.status === "claimed" && (
+                  <div className="mt-1 text-[11px] text-amber-300">
+                    Запрошена отмена — бот снимает ордер с биржи…
+                  </div>
+                )}
+                {orderResult?.stage === "limit_placed" && order.status === "claimed" && (
+                  <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-amber-200/90">
+                    {orderResult.order_id != null && <span>биржевой ордер #{String(orderResult.order_id)}</span>}
+                    {orderResult.limit_price != null && <span>лимит ${fmtPrice(Number(orderResult.limit_price))}</span>}
+                    {orderResult.qty != null && <span>qty {String(orderResult.qty)}</span>}
+                  </div>
+                )}
                 {order.status === "done" && orderResult && (
                   <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-emerald-200/90">
                     <CheckCircle2 className="h-3.5 w-3.5" />

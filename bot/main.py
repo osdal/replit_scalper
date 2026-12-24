@@ -4292,13 +4292,19 @@ async def _run_live_or_paper(
                     # Cancel stale orders on symbols with no position and no tracker position
                     bot_sym = cfg.symbol
                     if bot_sym not in syms_with_pos and not tracker.has_open_position():
-                        try:
-                            open_orders = await order_mgr.client.futures_get_open_orders(symbol=bot_sym)
-                            if open_orders:
-                                await order_mgr.client.futures_cancel_all_open_orders(symbol=bot_sym)
-                                log.info(f"[DUST] Canceled {len(open_orders)} stale orders on {bot_sym} (no position)")
-                        except Exception:
-                            pass
+                        if getattr(order_mgr, "manual_limit_entry_id", None):
+                            log.debug(
+                                f"[DUST] stale-order cleanup skipped: active manual limit "
+                                f"entry #{order_mgr.manual_limit_entry_id} on {bot_sym}"
+                            )
+                        else:
+                            try:
+                                open_orders = await order_mgr.client.futures_get_open_orders(symbol=bot_sym)
+                                if open_orders:
+                                    await order_mgr.client.futures_cancel_all_open_orders(symbol=bot_sym)
+                                    log.info(f"[DUST] Canceled {len(open_orders)} stale orders on {bot_sym} (no position)")
+                            except Exception:
+                                pass
                 except Exception as e:
                     log.debug(f"[DUST] Check error: {e}")
 
@@ -5646,6 +5652,19 @@ async def _run_live_or_paper(
                         or not (volume_usd > 0) or not (sl_pct > 0) or not (tp_pct > 0)):
                     await _ack("failed", note="invalid order payload")
                     continue
+                order_type = str(order.get("order_type") or "market").strip().lower()
+                if order_type not in ("market", "limit"):
+                    await _ack("failed", note="invalid order_type")
+                    continue
+                limit_price = None
+                if order_type == "limit":
+                    try:
+                        limit_price = float(order.get("limit_price") or 0.0)
+                    except (TypeError, ValueError):
+                        limit_price = None
+                    if limit_price is None or not (limit_price > 0) or limit_price == float("inf"):
+                        await _ack("failed", note="invalid limit_price")
+                        continue
 
                 # ARM-гейт (live): ручной вход тоже требует armed.
                 if os.getenv("REQUIRE_ARM", "false").lower() == "true" and not await _is_armed(cfg, log):
@@ -5670,10 +5689,15 @@ async def _run_live_or_paper(
                         continue
                     slot_reserved = bool(slot_check.get("reservation_id"))
 
-                entry_px = await _latest_price()
-                if not entry_px or entry_px <= 0:
-                    await _ack("failed", note="price_unavailable")
-                    continue
+                if order_type == "limit":
+                    # Уровни для сигнала/предпросмотра считаем от цены лимита;
+                    # после фактического исполнения они пересчитаются от fill.
+                    entry_px = float(limit_price)
+                else:
+                    entry_px = await _latest_price()
+                    if not entry_px or entry_px <= 0:
+                        await _ack("failed", note="price_unavailable")
+                        continue
                 if side == "LONG":
                     sl_px = entry_px * (1.0 - sl_pct / 100.0)
                     tp_px = entry_px * (1.0 + tp_pct / 100.0)
@@ -5691,10 +5715,34 @@ async def _run_live_or_paper(
                     mode=cfg.mode,
                 )
                 log.info(
-                    f"[MANUAL] executing order #{order_id} | {side} {cfg.symbol} "
+                    f"[MANUAL] executing order #{order_id} | {order_type.upper()} {side} {cfg.symbol} "
                     f"notional=${volume_usd:.2f} sl={sl_pct}% tp={tp_pct}% "
                     f"ref_entry={entry_px}"
+                    + (f" limit={limit_price}" if order_type == "limit" else "")
                 )
+
+                async def _limit_placed(payload: dict) -> None:
+                    try:
+                        await reporter.update_manual_order_progress(
+                            order_id, claim_token, result=payload,
+                            note="limit order placed on exchange",
+                        )
+                    except Exception as exc:
+                        log.debug(f"[MANUAL] limit progress update failed: {exc}")
+
+                async def _limit_cancel_check() -> bool:
+                    if shutdown_event.is_set() or _stop_requested:
+                        return True
+                    try:
+                        if await _get_global_mode(reporter, log) != "manual":
+                            return True
+                        cur = await reporter.get_manual_order(order_id)
+                        if cur and bool(cur.get("cancel_requested")):
+                            return True
+                    except Exception as exc:
+                        log.debug(f"[MANUAL] limit cancel check failed: {exc}")
+                    return False
+
                 # Ещё одна свежая проверка прямо перед ордером: за время
                 # проверки arm/риска и получения цены режим мог смениться.
                 if await reporter.get_global_mode() != "manual":
@@ -5707,11 +5755,18 @@ async def _run_live_or_paper(
                     tp1_close_pct_override=100.0,
                     manual_sl_pct=sl_pct,
                     manual_tp_pct=tp_pct,
+                    entry_order_type=order_type,
+                    entry_limit_price=limit_price,
+                    limit_placed_cb=_limit_placed if order_type == "limit" else None,
+                    limit_cancel_cb=_limit_cancel_check if order_type == "limit" else None,
                 )
                 if result is None:
                     reason = getattr(order_mgr, "last_open_error", None) or "open_failed"
                     log.warning(f"[MANUAL] order #{order_id} open failed: {reason}")
-                    await _ack("failed", note=reason)
+                    if str(reason).startswith("limit_cancelled"):
+                        await _ack("cancelled", note=reason)
+                    else:
+                        await _ack("failed", note=reason)
                     continue
                 fill_entry, qty = float(result[0]), float(result[1])
                 # Трекер и последующая reverse-логика должны видеть SL/TP,
@@ -5739,6 +5794,8 @@ async def _run_live_or_paper(
                     "trade_id": trade_id,
                     "symbol": cfg.symbol,
                     "side": side,
+                    "order_type": order_type,
+                    "limit_price": limit_price,
                     "entry_price": fill_entry,
                     "qty": qty,
                     "notional_usd": volume_usd,
@@ -5749,11 +5806,12 @@ async def _run_live_or_paper(
                 }
                 await _ack("done", result=result_payload)
                 events.info(
-                    f"MANUAL_ORDER_OPEN | {side} {cfg.symbol} order=#{order_id} "
-                    f"entry={fill_entry} qty={qty} notional=${volume_usd:.2f}"
+                    f"MANUAL_ORDER_OPEN | {order_type.upper()} {side} {cfg.symbol} "
+                    f"order=#{order_id} entry={fill_entry} qty={qty} "
+                    f"notional=${volume_usd:.2f}"
                 )
                 log.info(
-                    f"[MANUAL] order #{order_id} opened | {side} {cfg.symbol} "
+                    f"[MANUAL] order #{order_id} opened | {order_type.upper()} {side} {cfg.symbol} "
                     f"entry={fill_entry} qty={qty} sl={fill_sl} tp1={fill_tp}"
                 )
             except asyncio.CancelledError:

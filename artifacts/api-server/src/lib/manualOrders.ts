@@ -39,5 +39,13 @@ export async function cancelPendingManualOrders(note = "cancelled"): Promise<num
            processed_at = ${now}
      WHERE status = 'pending'
   `);
+  // Захваченную ботом заявку (например, уже стоящий на бирже лимит) нельзя
+  // просто перевести в cancelled: бот должен сам снять биржевой ордер.
+  // Поднимаем флаг отмены — потребитель увидит его в опросе и отменит вход.
+  await db.run(sql`
+    UPDATE manual_orders
+       SET cancel_requested = 1
+     WHERE status = 'claimed' AND cancel_requested = 0
+  `);
   return Number((res as { rowsAffected?: number }).rowsAffected ?? 0);
 }

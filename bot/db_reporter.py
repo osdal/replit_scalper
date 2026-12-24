@@ -134,7 +134,7 @@ class DbReporter:
         try:
             async with session.post(
                 f"{API_URL}/manual-orders/claim",
-                json={"symbol": self.symbol},
+                json={"symbol": self.symbol, "supports_limit": True},
                 timeout=aiohttp.ClientTimeout(total=5),
             ) as resp:
                 if resp.status >= 400:
@@ -144,6 +144,56 @@ class DbReporter:
                 return order if isinstance(order, dict) else None
         except Exception as e:
             self.log.debug(f"[MANUAL] claim error: {e}")
+            return None
+
+    async def get_manual_order(self, order_id: int) -> Optional[dict]:
+        """Текущее состояние ручной заявки (для проверки cancel_requested)."""
+        session = await self._get_session()
+        if session is None:
+            return None
+        try:
+            async with session.get(
+                f"{API_URL}/manual-orders/{int(order_id)}",
+                timeout=aiohttp.ClientTimeout(total=5),
+            ) as resp:
+                if resp.status >= 400:
+                    return None
+                data = await resp.json()
+                order = data.get("order")
+                return order if isinstance(order, dict) else None
+        except Exception as e:
+            self.log.debug(f"[MANUAL] get order error: {e}")
+            return None
+
+    async def update_manual_order_progress(
+        self,
+        order_id: int,
+        claim_token: str,
+        result: Optional[dict] = None,
+        note: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Промежуточный статус claimed-заявки (лимит выставлен на бирже)."""
+        session = await self._get_session()
+        if session is None:
+            return None
+        payload = {"claim_token": claim_token}
+        if result is not None:
+            payload["result"] = _clean_nums(result)
+        if note is not None:
+            payload["note"] = note
+        try:
+            async with session.post(
+                f"{API_URL}/manual-orders/{int(order_id)}/progress",
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=5),
+            ) as resp:
+                if resp.status >= 400:
+                    return None
+                data = await resp.json()
+                order = data.get("order")
+                return order if isinstance(order, dict) else {}
+        except Exception as e:
+            self.log.debug(f"[MANUAL] progress error: {e}")
             return None
 
     async def ack_manual_order(

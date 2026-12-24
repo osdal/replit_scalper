@@ -289,6 +289,10 @@ class OrderManager:
         self._last_leverage_log: Optional[Tuple[int, int]] = None
         # Причина последнего отказа open_position (для ack ручной заявки).
         self.last_open_error: Optional[str] = None
+        # orderId активного лимитного входа (пока ждём исполнения). Нужен
+        # фоновой чистке stale-ордеров, чтобы не снять рабочий лимит, пока
+        # позиция ещё не открыта.
+        self.manual_limit_entry_id: Optional[int] = None
 
     # ------------------------------------------------------------------ #
     #  Read-only cache helpers                                             #
@@ -2297,6 +2301,150 @@ class OrderManager:
 
         return entry_price, tp_qty, T_adj
 
+    async def _cancel_limit_entry_best_effort(self, order_id: int) -> None:
+        """Тихо снимает рабочий лимитный вход (при отмене задачи/остановке)."""
+        try:
+            await asyncio.shield(
+                self.client.futures_cancel_order(
+                    symbol=self.cfg.symbol, orderId=int(order_id)
+                )
+            )
+            self.log.info(f"[MANUAL] Limit entry cancelled on abort | orderId={order_id}")
+        except Exception as e:
+            self.log.warning(
+                f"[MANUAL] Limit entry cancel on abort failed | orderId={order_id}: {e}"
+            )
+
+    async def _wait_limit_entry_fill(
+        self,
+        order_id: int,
+        requested_qty: float,
+        limit_price: float,
+        cancel_cb=None,
+    ) -> Tuple[float, float, str, str]:
+        """Ждёт исполнения лимитного входа, опрашивая биржу.
+
+        Возвращает (filled_qty, fill_price, outcome, detail):
+          outcome="filled"    — есть исполненный объём (полный или частичный);
+          outcome="cancelled" — снят/истёк без исполнения;
+          outcome="failed"    — отклонён биржей.
+        cancel_cb() -> bool запрашивает отмену (пользователь/режим/остановка).
+        """
+        try:
+            poll_sec = float(os.getenv("MANUAL_LIMIT_POLL_SEC", "1") or "1")
+        except (TypeError, ValueError):
+            poll_sec = 1.0
+        poll_sec = max(0.5, min(poll_sec, 5.0))
+        try:
+            ttl_sec = float(os.getenv("MANUAL_LIMIT_TTL_SEC", "0") or "0")
+        except (TypeError, ValueError):
+            ttl_sec = 0.0
+        started = time.monotonic()
+        last_status = None
+        last_cancel_sent = 0.0
+
+        try:
+            while True:
+                try:
+                    order = await self.client.futures_get_order(
+                        symbol=self.cfg.symbol, orderId=int(order_id)
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    self.log.warning(
+                        f"[MANUAL] limit order #{order_id} status poll failed: {e}"
+                    )
+                    await asyncio.sleep(poll_sec)
+                    continue
+
+                status = str((order or {}).get("status") or "").upper()
+                try:
+                    executed = float((order or {}).get("executedQty") or 0.0)
+                except (TypeError, ValueError):
+                    executed = 0.0
+                try:
+                    avg = float((order or {}).get("avgPrice") or 0.0)
+                except (TypeError, ValueError):
+                    avg = 0.0
+
+                if status != last_status:
+                    self.log.info(
+                        f"[LIVE] Limit entry status | orderId={order_id} status={status} "
+                        f"executed={executed}/{requested_qty} avg={avg} price={limit_price}"
+                    )
+                    last_status = status
+
+                if status == "FILLED":
+                    if avg <= 0:
+                        avg = await self._get_fill_price(order, limit_price)
+                    filled_qty = executed if executed > 0 else requested_qty
+                    return filled_qty, (avg if avg > 0 else limit_price), "filled", ""
+
+                if status in ("CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"):
+                    if executed > 1e-12:
+                        if avg <= 0:
+                            avg = await self._get_fill_price(order, limit_price)
+                        self.log.warning(
+                            f"[LIVE] Limit entry {status} with partial fill | "
+                            f"orderId={order_id} executed={executed} avg={avg} — "
+                            f"tracking the filled part"
+                        )
+                        return executed, (avg if avg > 0 else limit_price), "filled", f"partial:{status}"
+                    if status == "REJECTED":
+                        reason = str(order.get("rejectReason") or "limit_rejected")
+                        return 0.0, 0.0, "failed", reason
+                    return 0.0, 0.0, "cancelled", f"limit_{status.lower()}"
+
+                # NEW / PARTIALLY_FILLED / PENDING_CANCEL
+                want_cancel = False
+                cancel_reason = "cancelled"
+                now = time.monotonic()
+                if cancel_cb is not None:
+                    try:
+                        want_cancel = bool(await cancel_cb())
+                    except Exception as e:
+                        self.log.debug(f"[MANUAL] limit cancel check failed: {e}")
+                if not want_cancel and ttl_sec > 0 and (now - started) >= ttl_sec:
+                    want_cancel = True
+                    cancel_reason = "limit_expired"
+                if want_cancel:
+                    if status != "PENDING_CANCEL" and (now - last_cancel_sent) >= 5.0:
+                        last_cancel_sent = now
+                        try:
+                            await self.client.futures_cancel_order(
+                                symbol=self.cfg.symbol, orderId=int(order_id)
+                            )
+                            self.log.info(
+                                f"[MANUAL] Limit entry cancel sent | orderId={order_id} "
+                                f"status={status} executed={executed} reason={cancel_reason}"
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as e:
+                            self.log.warning(
+                                f"[MANUAL] Limit entry cancel failed | orderId={order_id}: {e}"
+                            )
+                    await asyncio.sleep(poll_sec)
+                    continue
+                await asyncio.sleep(poll_sec)
+        except asyncio.CancelledError:
+            # Задачу отменяют при остановке: нельзя оставлять биржевой лимит
+            # без присмотра. Снимаем его best-effort перед пробросом отмены.
+            try:
+                order = await asyncio.shield(
+                    self.client.futures_get_order(
+                        symbol=self.cfg.symbol, orderId=int(order_id)
+                    )
+                )
+                st = str((order or {}).get("status") or "").upper()
+                ex = float((order or {}).get("executedQty") or 0.0)
+                if st not in ("FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED") and ex <= 1e-12:
+                    await self._cancel_limit_entry_best_effort(order_id)
+            except Exception:
+                await self._cancel_limit_entry_best_effort(order_id)
+            raise
+
     # ------------------------------------------------------------------ #
     #  Public API                                                          #
     # ------------------------------------------------------------------ #
@@ -2310,6 +2458,10 @@ class OrderManager:
         tp1_close_pct_override: Optional[float] = None,
         manual_sl_pct: Optional[float] = None,
         manual_tp_pct: Optional[float] = None,
+        entry_order_type: str = "market",
+        entry_limit_price: Optional[float] = None,
+        limit_placed_cb=None,
+        limit_cancel_cb=None,
     ) -> Optional[Tuple[float, float]]:
         """Открывает позицию.
 
@@ -2324,6 +2476,11 @@ class OrderManager:
         ручного входа: qty = notional / entry, обычные position_size_* проверки
         пропускаются, а недобор до minNotional отклоняется, а не поднимается.
         manual_sl_pct/manual_tp_pct — пересчёт SL/TP от фактической цены входа.
+
+        entry_order_type="limit" + entry_limit_price — ручной лимитный вход:
+        ордер ставится на бирже по цене лимита и ждёт исполнения (GTC), пока
+        не исполнится или его не отменят (limit_cancel_cb / остановка/смена
+        режима). После исполнения SL/TP и трекер получают фактическую цену.
         """
         self.last_open_error = None
         if mode is None:
@@ -2631,21 +2788,108 @@ class OrderManager:
 
         if mode == "live":
             await self._set_leverage()
-            order = await self.client.futures_create_order(
-                symbol=self.cfg.symbol,
-                side=_direction_to_side(signal.direction),
-                type=ORDER_TYPE_MARKET,
-                quantity=order_qty,
-            )
-            _audit("entry", symbol=self.cfg.symbol, direction=signal.direction, qty=order_qty, orderId=(order or {}).get("orderId"))
-            # Вход изменил позицию/баланс — кэши невалидны.
-            self._invalidate_caches()
-            entry_price = await self._get_fill_price(order, signal.entry_price)
-            self.log.info(
-                f"[LIVE] Market order placed | {signal.direction} {self.cfg.symbol} "
-                f"qty={qty} entry≈{entry_price}"
-                f"{' [RECOVERY]' if is_recovery else ''}"
-            )
+            is_limit_entry = str(entry_order_type or "market").strip().lower() == "limit"
+            if is_limit_entry:
+                if (entry_limit_price is None
+                        or not math.isfinite(float(entry_limit_price))
+                        or float(entry_limit_price) <= 0):
+                    self.last_open_error = "invalid_limit_price"
+                    return None
+                limit_px = await self._adjust_price(float(entry_limit_price), mode="live")
+                if limit_px <= 0:
+                    self.last_open_error = "invalid_limit_price"
+                    return None
+                self.manual_limit_entry_id = None
+                try:
+                    order = await self.client.futures_create_order(
+                        symbol=self.cfg.symbol,
+                        side=_direction_to_side(signal.direction),
+                        type=ORDER_TYPE_LIMIT,
+                        timeInForce=TIME_IN_FORCE_GTC,
+                        price=limit_px,
+                        quantity=order_qty,
+                    )
+                    order_id = int((order or {}).get("orderId") or 0)
+                    if order_id <= 0:
+                        self.last_open_error = "limit_order_no_id"
+                        return None
+                    self.manual_limit_entry_id = order_id
+                    _audit(
+                        "entry_limit_placed", symbol=self.cfg.symbol,
+                        direction=signal.direction, qty=order_qty,
+                        price=limit_px, orderId=order_id,
+                    )
+                    self._invalidate_caches()
+                    self.log.info(
+                        f"[LIVE] Limit entry order placed | {signal.direction} {self.cfg.symbol} "
+                        f"qty={order_qty} price={limit_px} orderId={order_id}"
+                        f"{' [RECOVERY]' if is_recovery else ''}"
+                    )
+                    if limit_placed_cb is not None:
+                        try:
+                            await limit_placed_cb({
+                                "stage": "limit_placed",
+                                "symbol": self.cfg.symbol,
+                                "side": signal.direction,
+                                "order_id": order_id,
+                                "limit_price": limit_px,
+                                "qty": order_qty,
+                                "notional_usd": float(notional_usd or 0.0),
+                                "status": str((order or {}).get("status") or "NEW"),
+                            })
+                        except Exception as e:
+                            self.log.warning(
+                                f"[MANUAL] limit progress callback failed | orderId={order_id}: {e}"
+                            )
+                    try:
+                        fill_qty, fill_px, outcome, detail = await self._wait_limit_entry_fill(
+                            order_id, order_qty, limit_px, cancel_cb=limit_cancel_cb,
+                        )
+                    except Exception:
+                        # Непредвиденная ошибка ожидания: не оставляем живой
+                        # биржевой лимит без присмотра.
+                        await self._cancel_limit_entry_best_effort(order_id)
+                        raise
+                finally:
+                    self.manual_limit_entry_id = None
+                if outcome == "cancelled":
+                    self.last_open_error = f"limit_cancelled:{detail}" if detail else "limit_cancelled"
+                    self.log.info(
+                        f"[LIVE] Limit entry cancelled | orderId={order_id} detail={detail}"
+                    )
+                    return None
+                if outcome != "filled":
+                    self.last_open_error = f"limit_failed:{detail}" if detail else "limit_failed"
+                    self.log.warning(
+                        f"[LIVE] Limit entry failed | orderId={order_id} detail={detail}"
+                    )
+                    return None
+                # Лимит исполнен (возможно, частично перед отменой остатка):
+                # учитываем фактически набранный объём и цену исполнения.
+                qty = fill_qty if fill_qty > 0 else qty
+                entry_price = fill_px if fill_px > 0 else limit_px
+                order = {"orderId": order_id, "status": "FILLED"}
+                self._invalidate_caches()
+                self.log.info(
+                    f"[LIVE] Limit entry filled | {signal.direction} {self.cfg.symbol} "
+                    f"orderId={order_id} qty={qty} entry={entry_price} detail={detail or 'ok'}"
+                )
+            else:
+                order = await self.client.futures_create_order(
+                    symbol=self.cfg.symbol,
+                    side=_direction_to_side(signal.direction),
+                    type=ORDER_TYPE_MARKET,
+                    quantity=order_qty,
+                )
+                _audit("entry", symbol=self.cfg.symbol, direction=signal.direction, qty=order_qty, orderId=(order or {}).get("orderId"))
+                # Вход изменил позицию/баланс — кэши невалидны.
+                self._invalidate_caches()
+                entry_price = await self._get_fill_price(order, signal.entry_price)
+                self.log.info(
+                    f"[LIVE] Market order placed | {signal.direction} {self.cfg.symbol} "
+                    f"qty={qty} entry≈{entry_price}"
+                    f"{' [RECOVERY]' if is_recovery else ''}"
+                )
             # Verify position exists on exchange before continuing
             # Retry up to 3 times with 1s delay — position may appear with slight delay
             real_qty = 0.0
@@ -2663,6 +2907,7 @@ class OrderManager:
                     f"order sent but no position found on exchange. "
                     f"qty={qty} direction={signal.direction} order_status={order.get('status')}"
                 )
+                self.last_open_error = "position_not_found_after_fill"
                 return None
             if real_qty < qty * 0.9:
                 self.log.warning(

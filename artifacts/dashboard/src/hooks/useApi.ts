@@ -133,6 +133,7 @@ export async function fetchMarketCandles(
 
 /** Одноразовая ручная заявка (очередь для бота, только в режиме manual). */
 export type ManualOrderSide = "LONG" | "SHORT";
+export type ManualOrderType = "market" | "limit";
 export type ManualOrderStatus = "pending" | "claimed" | "done" | "failed" | "cancelled";
 
 export interface ManualOrder {
@@ -142,6 +143,9 @@ export interface ManualOrder {
   volume_usd: number;
   sl_pct: number;
   tp_pct: number;
+  order_type?: ManualOrderType;
+  limit_price?: number | null;
+  cancel_requested?: boolean;
   status: ManualOrderStatus;
   note?: string | null;
   result?: Record<string, unknown> | null;
@@ -156,6 +160,8 @@ export interface CreateManualOrderPayload {
   volume_usd: number;
   sl_pct: number;
   tp_pct: number;
+  order_type?: ManualOrderType;
+  limit_price?: number;
 }
 
 export async function createManualOrder(
@@ -171,6 +177,15 @@ export async function createManualOrder(
 
 export async function fetchManualOrder(id: number): Promise<{ ok: boolean; order: ManualOrder }> {
   return apiFetch(`${API}/manual-orders/${id}`);
+}
+
+export async function cancelManualOrder(
+  id: number,
+): Promise<{ ok: boolean; order: ManualOrder; cancelling?: boolean }> {
+  return apiFetch(`${API}/manual-orders/${id}/cancel`, {
+    method: "POST",
+    timeoutMs: ACTION_TIMEOUT_MS,
+  });
 }
 
 export async function fetchManualOrders(
