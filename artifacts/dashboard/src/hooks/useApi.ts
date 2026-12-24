@@ -49,6 +49,13 @@ export async function fetchBot(symbol: string) {
   return apiFetch(`${API}/bots/${encodeURIComponent(symbol.toUpperCase())}`);
 }
 
+/** Текущая mark-цена символа с Binance (через кэш API). */
+export async function fetchTickerPrice(
+  symbol: string,
+): Promise<{ symbol: string; price: number | string; source?: string }> {
+  return apiFetch(`${API}/ticker/price/${encodeURIComponent(symbol.toUpperCase())}`, { timeoutMs: 10000 });
+}
+
 // Глобальный режим флота: "semi_auto" (полуавтоматический — обычные входы
 // бота по сигналам), "manual" (ручной — только явные одноразовые заявки из
 // диалога) или "auto" (тренд-оркестратор). Локальный для каждого API

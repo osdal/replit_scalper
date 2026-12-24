@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -17,6 +17,7 @@ import {
   fetchBot,
   fetchManualOrder,
   fetchMarketCandles,
+  fetchTickerPrice,
   fetchTrades,
   type ManualOrder,
   type ManualOrderSide,
@@ -169,9 +170,21 @@ const PRICE_BOTTOM = 286;
 const VOL_TOP = 306;
 const VOL_BOTTOM = 378;
 
-function CandleChart({ candles, slPrice, tpPrice, fullscreen }: { candles: MarketCandle[]; slPrice?: number | null; tpPrice?: number | null; fullscreen?: boolean }) {
+function CandleChart({
+  candles,
+  slPrice,
+  tpPrice,
+  currentPrice,
+  fullscreen,
+}: {
+  candles: MarketCandle[];
+  slPrice?: number | null;
+  tpPrice?: number | null;
+  currentPrice?: number | null;
+  fullscreen?: boolean;
+}) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-  const [hoverPrice, setHoverPrice] = useState<number | null>(null);
+  const [hoverYPos, setHoverYPos] = useState<number | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
 
   const visible = useMemo(() => candles.slice(-80), [candles]);
@@ -196,6 +209,10 @@ function CandleChart({ candles, slPrice, tpPrice, fullscreen }: { candles: Marke
       lo = Math.min(lo, tpPrice);
       hi = Math.max(hi, tpPrice);
     }
+    if (currentPrice != null && Number.isFinite(currentPrice)) {
+      lo = Math.min(lo, currentPrice);
+      hi = Math.max(hi, currentPrice);
+    }
     if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) {
       lo = Math.min(...visible.map((c) => c.low));
       hi = Math.max(...visible.map((c) => c.high));
@@ -213,14 +230,41 @@ function CandleChart({ candles, slPrice, tpPrice, fullscreen }: { candles: Marke
     const volMax = maxVol > 0 ? maxVol : 1;
     const vy = (vol: number) => VOL_BOTTOM - (vol / volMax) * (VOL_BOTTOM - VOL_TOP);
     return { plotL, plotR, plotW, yMin, yMax, step, x, y, vy };
-  }, [visible, slPrice, tpPrice]);
+  }, [visible, slPrice, tpPrice, currentPrice]);
 
-  const onMove = (e: ReactMouseEvent<SVGSVGElement>) => {
+  const clearHover = () => {
+    setHoverIdx(null);
+    setHoverYPos(null);
+  };
+
+  const updateHover = (clientX: number, clientY: number) => {
     if (!geom || !svgRef.current) return;
-    const rect = svgRef.current.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const px = ((e.clientX - rect.left) / rect.width) * VIEW_W;
-    const py = ((e.clientY - rect.top) / rect.height) * VIEW_H;
+    const svg = svgRef.current;
+    let px = 0;
+    let py = 0;
+    let mapped = false;
+    // getScreenCTM учитывает viewBox, растяжение fullscreen и CSS-поворот
+    // оверлея на телефоне — координаты касания/мышки попадают точно.
+    try {
+      const ctm = svg.getScreenCTM();
+      if (ctm) {
+        const pt = svg.createSVGPoint();
+        pt.x = clientX;
+        pt.y = clientY;
+        const local = pt.matrixTransform(ctm.inverse());
+        px = local.x;
+        py = local.y;
+        mapped = true;
+      }
+    } catch {
+      // fallback ниже
+    }
+    if (!mapped) {
+      const rect = svg.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      px = ((clientX - rect.left) / rect.width) * VIEW_W;
+      py = ((clientY - rect.top) / rect.height) * VIEW_H;
+    }
 
     // Вертикальная линия — по ближайшей свече под курсором.
     const rel = (px - PAD_L) / geom.step;
@@ -230,13 +274,12 @@ function CandleChart({ candles, slPrice, tpPrice, fullscreen }: { candles: Marke
       setHoverIdx(Math.max(0, Math.min(visible.length - 1, Math.floor(rel))));
     }
 
-    // Горизонтальная линия — точно по цене под курсором (без привязки к свече).
+    // Горизонтальная линия — ровно на высоте курсора; цена считается из этой
+    // высоты при отрисовке, поэтому всегда соответствует мышке/пальцу.
     if (py < PRICE_TOP || py > PRICE_BOTTOM) {
-      setHoverPrice(null);
+      setHoverYPos(null);
     } else {
-      const ratio = (py - PRICE_TOP) / (PRICE_BOTTOM - PRICE_TOP);
-      const price = geom.yMax - ratio * (geom.yMax - geom.yMin);
-      setHoverPrice(Math.min(geom.yMax, Math.max(geom.yMin, price)));
+      setHoverYPos(py);
     }
   };
 
@@ -272,16 +315,30 @@ function CandleChart({ candles, slPrice, tpPrice, fullscreen }: { candles: Marke
     .join(" ");
   const bodyW = Math.max(2, geom.step * 0.62);
   const active = hoverIdx != null ? visible[hoverIdx] : visible[visible.length - 1];
-  const hoverY = hoverPrice != null ? geom.y(hoverPrice) : null;
+  const hoverY = hoverYPos;
+  const hoverPrice = hoverYPos != null
+    ? geom.yMax - ((hoverYPos - PRICE_TOP) / (PRICE_BOTTOM - PRICE_TOP)) * (geom.yMax - geom.yMin)
+    : null;
   const hoverTagW = 78;
   const hoverTagH = 18;
   const hoverTagY = hoverY != null
     ? Math.max(PRICE_TOP, Math.min(hoverY - hoverTagH / 2, PRICE_BOTTOM - hoverTagH))
     : null;
+  const currentY = currentPrice != null && Number.isFinite(currentPrice) ? geom.y(currentPrice) : null;
+  const currentTagW = 84;
+  const currentTagH = 18;
+  const currentTagY = currentY != null
+    ? Math.max(PRICE_TOP, Math.min(currentY - currentTagH / 2, PRICE_BOTTOM - currentTagH))
+    : null;
 
   return (
     <div className={fullscreen ? "flex min-h-0 flex-1 flex-col" : undefined}>
       <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-zinc-400">
+        {currentPrice != null && (
+          <span className="inline-flex items-center gap-1 rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[11px] font-bold text-zinc-900">
+            Текущая цена: ${fmtPrice(currentPrice)}
+          </span>
+        )}
         <span className="inline-flex items-center gap-1"><span className="inline-block h-0.5 w-4 bg-sky-400" />EMA20</span>
         <span className="inline-flex items-center gap-1"><span className="inline-block h-0.5 w-4 bg-fuchsia-400" />EMA50</span>
         <span className="inline-flex items-center gap-1"><span className="inline-block h-0.5 w-4 bg-amber-400" />BB(20,2)</span>
@@ -303,10 +360,19 @@ function CandleChart({ candles, slPrice, tpPrice, fullscreen }: { candles: Marke
           viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
           preserveAspectRatio={fullscreen ? "none" : "xMidYMid meet"}
           className={fullscreen ? "h-full w-full touch-none select-none" : "h-auto w-full touch-none select-none"}
-          onMouseMove={onMove}
-          onMouseLeave={() => {
-            setHoverIdx(null);
-            setHoverPrice(null);
+          onPointerMove={(e) => updateHover(e.clientX, e.clientY)}
+          onPointerDown={(e) => {
+            updateHover(e.clientX, e.clientY);
+            if (e.pointerType !== "mouse") {
+              try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+            }
+          }}
+          onPointerUp={(e) => {
+            if (e.pointerType !== "mouse") clearHover();
+          }}
+          onPointerCancel={clearHover}
+          onPointerLeave={(e) => {
+            if (e.pointerType === "mouse") clearHover();
           }}
         >
           {gridPrices.map((p) => (
@@ -396,6 +462,41 @@ function CandleChart({ candles, slPrice, tpPrice, fullscreen }: { candles: Marke
           )}
           {ema20 && <polyline points={ema20} fill="none" stroke="#38bdf8" strokeWidth={1.2} opacity={0.9} />}
           {ema50 && <polyline points={ema50} fill="none" stroke="#e879f9" strokeWidth={1.1} opacity={0.8} />}
+
+          {currentY != null && currentPrice != null && currentPrice >= geom.yMin && currentPrice <= geom.yMax && (
+            <g>
+              <line
+                x1={geom.plotL}
+                x2={geom.plotR}
+                y1={currentY}
+                y2={currentY}
+                stroke="#fafafa"
+                strokeWidth={1.2}
+                opacity={0.9}
+              />
+              <rect
+                x={geom.plotR - currentTagW - 2}
+                y={currentTagY ?? currentY}
+                width={currentTagW}
+                height={currentTagH}
+                rx={3}
+                fill="#fafafa"
+                stroke="#09090b"
+                strokeWidth={0.8}
+              />
+              <text
+                x={geom.plotR - currentTagW / 2 - 2}
+                y={(currentTagY ?? currentY) + 12.5}
+                textAnchor="middle"
+                fontSize="10"
+                fontWeight="700"
+                fill="#09090b"
+                fontFamily="monospace"
+              >
+                {fmtPrice(currentPrice)}
+              </text>
+            </g>
+          )}
 
           {hoverIdx != null && (
             <line
@@ -494,6 +595,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   const [order, setOrder] = useState<ManualOrder | null>(null);
   const [activeTrade, setActiveTrade] = useState<OpenTradeRow | null>(null);
   const [botPosition, setBotPosition] = useState<BotPositionRow | null>(null);
+  const [livePrice, setLivePrice] = useState<number | null>(null);
   const legSigRef = useRef<string | null | undefined>(undefined);
   const timeframeRef = useRef(timeframe);
   timeframeRef.current = timeframe;
@@ -597,10 +699,38 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
     };
   }, [symbol]);
 
+  // Текущая mark-цена (обновляется чаще, чем свечи).
+  useEffect(() => {
+    let cancelled = false;
+    let inFlight = false;
+    setLivePrice(null);
+    const pollPrice = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const resp = await fetchTickerPrice(symbol);
+        if (cancelled) return;
+        const p = positivePrice(resp?.price);
+        if (p != null) setLivePrice((prev) => (prev === p ? prev : p));
+      } catch {
+        // Нет живого тикера — останется lastClose свечей.
+      } finally {
+        inFlight = false;
+      }
+    };
+    void pollPrice();
+    const id = window.setInterval(() => { void pollPrice(); }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [symbol]);
+
   // Показываем только данные текущего таймфрейма (кэш последнего ответа).
   const candles = data?.timeframe === timeframe ? data.candles : [];
   const indicators = data?.timeframe === timeframe ? data.indicators : null;
   const lastClose = indicators?.last_close ?? candles[candles.length - 1]?.close ?? null;
+  const currentPrice = livePrice ?? lastClose;
   const trendInfo = trendStrengthInfo(indicators?.adx ?? null);
 
   const volumeNum = parsePositive(volume);
@@ -609,11 +739,11 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   const lossUsd = volumeNum != null && slNum != null ? (volumeNum * slNum) / 100 : null;
   const profitUsd = volumeNum != null && tpNum != null ? (volumeNum * tpNum) / 100 : null;
   // Предпросмотр уровней по форме (для полей ввода и когда позиции нет).
-  const slPrice = lastClose != null && slNum != null
-    ? side === "LONG" ? lastClose * (1 - slNum / 100) : lastClose * (1 + slNum / 100)
+  const slPrice = currentPrice != null && slNum != null
+    ? side === "LONG" ? currentPrice * (1 - slNum / 100) : currentPrice * (1 + slNum / 100)
     : null;
-  const tpPrice = lastClose != null && tpNum != null
-    ? side === "LONG" ? lastClose * (1 + tpNum / 100) : lastClose * (1 - tpNum / 100)
+  const tpPrice = currentPrice != null && tpNum != null
+    ? side === "LONG" ? currentPrice * (1 + tpNum / 100) : currentPrice * (1 - tpNum / 100)
     : null;
 
   // Для графика при открытой позиции берём реальные уровни активной ноги из
@@ -763,6 +893,14 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
           {chartFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
         </Button>
         <div className="ml-auto flex flex-wrap items-center gap-2 text-xs">
+          {currentPrice != null && (
+            <span
+              className="rounded-md border border-zinc-400/60 bg-zinc-100 px-2 py-0.5 font-mono text-[11px] font-bold text-zinc-900"
+              title="Текущая цена (mark price)"
+            >
+              Цена ${fmtPrice(currentPrice)}
+            </span>
+          )}
           <span className="inline-flex items-center gap-1 text-zinc-400">
             <Activity className="h-3.5 w-3.5" />
             Сила тренда (ADX):
@@ -808,7 +946,13 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
               )}
             </div>
           )}
-          <CandleChart candles={candles} slPrice={chartSlPrice} tpPrice={chartTpPrice} fullscreen={chartFullscreen} />
+          <CandleChart
+            candles={candles}
+            slPrice={chartSlPrice}
+            tpPrice={chartTpPrice}
+            currentPrice={currentPrice}
+            fullscreen={chartFullscreen}
+          />
         </>
       )}
     </div>
@@ -828,8 +972,8 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
             <span className="rounded bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-300">
               Ручной одноразовый вход
             </span>
-            {lastClose != null && (
-              <span className="font-mono text-sm text-zinc-300">${fmtPrice(lastClose)}</span>
+            {currentPrice != null && (
+              <span className="font-mono text-sm font-semibold text-zinc-100">${fmtPrice(currentPrice)}</span>
             )}
           </div>
           <button
@@ -1019,7 +1163,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                     </span>
                   </div>
                   <div className="text-[11px] text-zinc-500">
-                    Расчёт от цены последней свечи; фактический вход — по рынку, SL/TP пересчитываются от цены исполнения.
+                    Расчёт от текущей цены; фактический вход — по рынку, SL/TP пересчитываются от цены исполнения.
                   </div>
                 </div>
               </div>
