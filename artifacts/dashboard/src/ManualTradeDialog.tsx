@@ -3,9 +3,13 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  Copy,
+  Download,
   Maximize2,
   Minimize2,
   RefreshCw,
+  Share2,
+  Sparkles,
   TrendingDown,
   TrendingUp,
   X,
@@ -172,6 +176,263 @@ const PRICE_BOTTOM = 286;
 const VOL_TOP = 306;
 const VOL_BOTTOM = 378;
 
+// ── AI semi-auto helpers (free: local screenshot + prompt, manual Claude chat) ──
+
+type AiDirection = "LONG" | "SHORT" | "WAIT";
+
+interface AiRecommendation {
+  direction: AiDirection;
+  entry: number | null;
+  sl: number | null;
+  tp: number | null;
+  confidence: number | null;
+  reason: string;
+  invalidation: string;
+}
+
+interface AiPromptParams {
+  symbol: string;
+  timeframe: MarketTimeframe;
+  currentPrice: number | null;
+  candles: MarketCandle[];
+  indicators: MarketCandlesResponse["indicators"] | null;
+  tfSummaries: Array<{
+    timeframe: MarketTimeframe;
+    indicators: MarketCandlesResponse["indicators"] | null;
+    lastClose: number | null;
+  }>;
+}
+
+function buildAiPrompt({ symbol, timeframe, currentPrice, candles, indicators, tfSummaries }: AiPromptParams): string {
+  const last = candles[candles.length - 1] ?? null;
+  const fmt = (v: number | null | undefined) => (v != null && Number.isFinite(v) ? fmtPrice(v) : "—");
+  const adx = indicators?.adx ?? null;
+  const trendLabel = trendStrengthInfo(adx).label;
+  const tfLines = tfSummaries
+    .filter((t) => t.timeframe !== timeframe)
+    .map((t) => {
+      const ind = t.indicators;
+      const adxText = ind?.adx != null ? `${ind.adx.toFixed(1)} (${trendStrengthInfo(ind.adx).label})` : "—";
+      return `- ${t.timeframe}: цена $${fmt(t.lastClose)}, ADX ${adxText}, EMA20 $${fmt(ind?.last_ema20)}, EMA50 $${fmt(ind?.last_ema50)}`;
+    });
+  const lines = [
+    "Ты — опытный трейдер-аналитик. Проанализируй скриншот моего графика и дай конкретную рекомендацию по сделке.",
+    "",
+    `Пара: ${symbol}`,
+    `Таймфрейм графика: ${timeframe}`,
+    `Текущая цена (mark price): $${fmt(currentPrice)}`,
+    "",
+    `Данные по графику (${timeframe}):`,
+    `- ADX: ${adx != null ? adx.toFixed(1) : "—"} — ${trendLabel}`,
+    `- EMA20: $${fmt(indicators?.last_ema20)} / EMA50: $${fmt(indicators?.last_ema50)}`,
+    `- Bollinger(20,2): upper $${fmt(indicators?.last_bb_upper)} / middle $${fmt(indicators?.last_bb_middle)} / lower $${fmt(indicators?.last_bb_lower)}`,
+    last
+      ? `- Последняя свеча: O $${fmt(last.open)} · H $${fmt(last.high)} · L $${fmt(last.low)} · C $${fmt(last.close)} · V ${Math.round(last.volume)}`
+      : "- Последняя свеча: нет данных",
+  ];
+  if (tfLines.length > 0) {
+    lines.push("", "Числовой контекст по другим таймфреймам:", ...tfLines);
+  }
+  lines.push(
+    "",
+    "На скриншоте: свечи, EMA20 (голубая), EMA50 (фиолетовая), Bollinger (жёлтые полосы и серая средняя), объёмы. Это чистый график без моих линий SL/TP и лимитов.",
+    "",
+    "Что нужно:",
+    "1. Направление: LONG (покупка), SHORT (продажа) или WAIT (входить не стоит).",
+    "2. Конкретные абсолютные цены: entry (точка входа), sl (стоп-лосс), tp (тейк-профит).",
+    "3. Уровни должны соответствовать видимой структуре графика и текущей цене. Для LONG: sl < entry < tp. Для SHORT: tp < entry < sl.",
+    "4. Если входить не стоит — direction WAIT, entry/sl/tp null.",
+    "",
+    "Ответь СТРОГО одним JSON без markdown и без пояснений вокруг:",
+    '{"direction":"LONG|SHORT|WAIT","entry":123.45,"sl":120.0,"tp":130.0,"confidence":0.0,"reason":"кратко почему","invalidation":"условие отмены"}',
+    "Числа — обычные числа (не строки и не проценты). confidence — от 0 до 1.",
+  );
+  return lines.join("\n");
+}
+
+function extractJsonBlock(text: string): string | null {
+  const start = text.indexOf("{");
+  if (start < 0) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) return text.slice(start, i + 1);
+    }
+  }
+  return null;
+}
+
+function toAiNumber(v: unknown): number | null {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  if (typeof v !== "string") return null;
+  let s = v.trim().replace(/[\s\u00a0$]/g, "");
+  if (s === "") return null;
+  if (s.includes(",") && s.includes(".")) s = s.replace(/,/g, "");
+  else s = s.replace(",", ".");
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseAiRecommendation(raw: string): { rec: AiRecommendation | null; error: string | null } {
+  const block = extractJsonBlock(raw);
+  if (!block) {
+    return {
+      rec: null,
+      error: "В ответе не найден JSON. Попросите Claude ответить строго по схеме из промпта.",
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(block);
+  } catch {
+    return { rec: null, error: "Не удалось разобрать JSON из ответа. Проверьте, что Claude вернул валидный JSON." };
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return { rec: null, error: "Ответ не является JSON-объектом." };
+  }
+  const obj = parsed as Record<string, unknown>;
+  const rawDir = String(obj.direction ?? obj.side ?? obj.signal ?? obj.bias ?? "").trim().toUpperCase();
+  let direction: AiDirection | null = null;
+  if (["LONG", "BUY", "UP", "БЫЧИЙ", "ПОКУПКА", "ЛОНГ"].includes(rawDir)) direction = "LONG";
+  else if (["SHORT", "SELL", "DOWN", "МЕДВЕЖИЙ", "ПРОДАЖА", "ШОРТ"].includes(rawDir)) direction = "SHORT";
+  else if (["WAIT", "NONE", "NO_TRADE", "HOLD", "FLAT", "ЖДАТЬ", "НЕТ"].includes(rawDir)) direction = "WAIT";
+  if (!direction) {
+    return { rec: null, error: `Не распознано направление: "${rawDir || "пусто"}". Ожидается LONG, SHORT или WAIT.` };
+  }
+  const entry = (() => {
+    const n = toAiNumber(obj.entry ?? obj.entry_price ?? obj.entryPrice ?? obj.price);
+    return n != null && n > 0 ? n : null;
+  })();
+  const sl = toAiNumber(obj.sl ?? obj.stop_loss ?? obj.stopLoss ?? obj.sl_price ?? obj.stop);
+  const tp = toAiNumber(obj.tp ?? obj.take_profit ?? obj.takeProfit ?? obj.tp_price ?? obj.tp1 ?? obj.target);
+  let confidence = toAiNumber(obj.confidence ?? obj.conf);
+  if (confidence != null && confidence > 1 && confidence <= 100) confidence /= 100;
+  const reasonRaw = obj.reason ?? obj.reasons ?? obj.rationale ?? obj.comment ?? "";
+  const reason = Array.isArray(reasonRaw) ? reasonRaw.map(String).join("; ") : String(reasonRaw ?? "");
+  const invalidationRaw = obj.invalidation ?? obj.invalidation_condition ?? obj.cancel_if ?? "";
+  const invalidation = Array.isArray(invalidationRaw) ? invalidationRaw.map(String).join("; ") : String(invalidationRaw ?? "");
+  if (direction !== "WAIT") {
+    if (sl == null || sl <= 0 || tp == null || tp <= 0) {
+      return { rec: null, error: "Для LONG/SHORT нужны положительные абсолютные цены sl и tp." };
+    }
+  }
+  return {
+    rec: {
+      direction,
+      entry,
+      sl: sl != null && sl > 0 ? sl : null,
+      tp: tp != null && tp > 0 ? tp : null,
+      confidence: confidence != null && Number.isFinite(confidence) ? confidence : null,
+      reason,
+      invalidation,
+    },
+    error: null,
+  };
+}
+
+async function exportChartSvgToPng(
+  svg: SVGSVGElement,
+  meta: { title: string; subtitle: string },
+): Promise<Blob> {
+  const clone = svg.cloneNode(true) as SVGSVGElement;
+  clone.querySelectorAll("[data-ai-hide]").forEach((el) => el.remove());
+  clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+  clone.setAttribute("width", String(VIEW_W));
+  clone.setAttribute("height", String(VIEW_H));
+  const ns = "http://www.w3.org/2000/svg";
+  const bg = document.createElementNS(ns, "rect");
+  bg.setAttribute("x", "0");
+  bg.setAttribute("y", "0");
+  bg.setAttribute("width", String(VIEW_W));
+  bg.setAttribute("height", String(VIEW_H));
+  bg.setAttribute("fill", "#09090b");
+  clone.insertBefore(bg, clone.firstChild);
+
+  const svgText = new XMLSerializer().serializeToString(clone);
+  const svgUrl = URL.createObjectURL(new Blob([svgText], { type: "image/svg+xml;charset=utf-8" }));
+  try {
+    const img = new Image();
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error("Не удалось отрисовать SVG графика"));
+      img.src = svgUrl;
+    });
+    const scale = 2;
+    const headerH = 44;
+    const canvas = document.createElement("canvas");
+    canvas.width = VIEW_W * scale;
+    canvas.height = (VIEW_H + headerH) * scale;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas недоступен в этом браузере");
+    ctx.fillStyle = "#09090b";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = "#fafafa";
+    ctx.font = "bold 15px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+    ctx.textAlign = "left";
+    ctx.fillText(meta.title, 16 * scale, (headerH * scale) / 2);
+    ctx.fillStyle = "#a1a1aa";
+    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+    ctx.textAlign = "right";
+    ctx.fillText(meta.subtitle, canvas.width - 16 * scale, (headerH * scale) / 2);
+    ctx.drawImage(img, 0, headerH * scale, VIEW_W * scale, VIEW_H * scale);
+    return await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Не удалось сохранить PNG"))), "image/png");
+    });
+  } finally {
+    URL.revokeObjectURL(svgUrl);
+  }
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fallback ниже (HTTP/IP на телефоне часто без Clipboard API)
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function canShareAiBlob(blob: Blob | null): boolean {
+  if (!blob || typeof File === "undefined" || typeof navigator === "undefined" || typeof navigator.canShare !== "function") {
+    return false;
+  }
+  try {
+    return navigator.canShare({ files: [new File([blob], "chart.png", { type: "image/png" })] });
+  } catch {
+    return false;
+  }
+}
+
 function CandleChart({
   candles,
   slPrice,
@@ -179,6 +440,7 @@ function CandleChart({
   currentPrice,
   limitPrice,
   fullscreen,
+  svgOutRef,
 }: {
   candles: MarketCandle[];
   slPrice?: number | null;
@@ -186,6 +448,7 @@ function CandleChart({
   currentPrice?: number | null;
   limitPrice?: number | null;
   fullscreen?: boolean;
+  svgOutRef?: { current: SVGSVGElement | null };
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [hoverYPos, setHoverYPos] = useState<number | null>(null);
@@ -370,7 +633,10 @@ function CandleChart({
       </div>
       <div className={fullscreen ? "min-h-0 flex-1 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950" : "overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950"}>
         <svg
-          ref={svgRef}
+          ref={(el) => {
+            svgRef.current = el;
+            if (svgOutRef) svgOutRef.current = el;
+          }}
           viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
           preserveAspectRatio={fullscreen ? "none" : "xMidYMid meet"}
           className={fullscreen ? "h-full w-full touch-none select-none" : "h-auto w-full touch-none select-none"}
@@ -413,6 +679,7 @@ function CandleChart({
           ))}
           {slPrice != null && slPrice >= geom.yMin && slPrice <= geom.yMax && (
             <line
+              data-ai-hide="preview-level"
               x1={geom.plotL}
               x2={geom.plotR}
               y1={geom.y(slPrice)}
@@ -424,6 +691,7 @@ function CandleChart({
           )}
           {tpPrice != null && tpPrice >= geom.yMin && tpPrice <= geom.yMax && (
             <line
+              data-ai-hide="preview-level"
               x1={geom.plotL}
               x2={geom.plotR}
               y1={geom.y(tpPrice)}
@@ -514,6 +782,7 @@ function CandleChart({
 
           {hoverIdx != null && (
             <line
+              data-ai-hide="hover"
               x1={geom.x(hoverIdx)}
               x2={geom.x(hoverIdx)}
               y1={PRICE_TOP}
@@ -524,7 +793,7 @@ function CandleChart({
             />
           )}
           {limitY != null && limitPrice != null && limitPrice >= geom.yMin && limitPrice <= geom.yMax && (
-            <g>
+            <g data-ai-hide="preview-level">
               <line
                 x1={geom.plotL}
                 x2={geom.plotR}
@@ -559,7 +828,7 @@ function CandleChart({
           )}
 
           {hoverY != null && hoverPrice != null && (
-            <g>
+            <g data-ai-hide="hover">
               <line
                 x1={geom.plotL}
                 x2={geom.plotR}
@@ -648,6 +917,16 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   const [activeTrade, setActiveTrade] = useState<OpenTradeRow | null>(null);
   const [botPosition, setBotPosition] = useState<BotPositionRow | null>(null);
   const [livePrice, setLivePrice] = useState<number | null>(null);
+  const [aiPanelOpen, setAiPanelOpen] = useState(false);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiBlob, setAiBlob] = useState<Blob | null>(null);
+  const [aiPrompt, setAiPrompt] = useState("");
+  const [aiAnswer, setAiAnswer] = useState("");
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiCopied, setAiCopied] = useState<"image" | "prompt" | null>(null);
+  const [aiRec, setAiRec] = useState<AiRecommendation | null>(null);
+  const [aiApplied, setAiApplied] = useState<string | null>(null);
+  const aiChartRef = useRef<SVGSVGElement | null>(null);
   const legSigRef = useRef<string | null | undefined>(undefined);
   const timeframeRef = useRef(timeframe);
   timeframeRef.current = timeframe;
@@ -831,6 +1110,177 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
     if (!orderBusy) setOrder(null);
     setSubmitError(null);
   };
+
+  const aiImageUrl = useMemo(() => (aiBlob ? URL.createObjectURL(aiBlob) : null), [aiBlob]);
+  useEffect(() => {
+    if (!aiImageUrl) return;
+    return () => URL.revokeObjectURL(aiImageUrl);
+  }, [aiImageUrl]);
+  const canShareAi = canShareAiBlob(aiBlob);
+
+  const prepareAiAnalysis = async () => {
+    setAiPanelOpen(true);
+    setAiBusy(true);
+    setAiError(null);
+    setAiCopied(null);
+    setAiRec(null);
+    setAiApplied(null);
+    setAiBlob(null);
+    setAiPrompt("");
+    setAiAnswer("");
+    try {
+      const svg = aiChartRef.current;
+      if (!svg) throw new Error("График ещё не отрисован — дождитесь загрузки свечей.");
+      const currentData = data?.timeframe === timeframe ? data : null;
+      if (!currentData || currentData.candles.length === 0) {
+        throw new Error("График ещё загружается — нажмите «AI-разбор» через секунду.");
+      }
+      const basis = livePrice ?? currentData.indicators?.last_close ?? currentData.candles[currentData.candles.length - 1]?.close ?? null;
+      const otherTfs = TIMEFRAMES.filter((tf) => tf !== timeframe);
+      const settled = await Promise.allSettled(otherTfs.map((tf) => fetchMarketCandles(symbol, tf)));
+      const tfSummaries = [
+        { timeframe, indicators: currentData.indicators ?? null, lastClose: basis },
+        ...settled.map((r, idx) => {
+          const tf = otherTfs[idx];
+          if (r.status !== "fulfilled") return { timeframe: tf, indicators: null, lastClose: null };
+          const resp = r.value;
+          const lastClose = resp.indicators?.last_close ?? resp.candles[resp.candles.length - 1]?.close ?? null;
+          return { timeframe: tf, indicators: resp.indicators ?? null, lastClose };
+        }),
+      ];
+      const prompt = buildAiPrompt({
+        symbol,
+        timeframe,
+        currentPrice: basis,
+        candles: currentData.candles,
+        indicators: currentData.indicators ?? null,
+        tfSummaries,
+      });
+      const blob = await exportChartSvgToPng(svg, {
+        title: `${symbol} · ${timeframe}`,
+        subtitle: `Цена $${fmtPrice(basis)} · ${new Date().toLocaleString("ru-RU")}`,
+      });
+      setAiPrompt(prompt);
+      setAiBlob(blob);
+    } catch (e) {
+      setAiError(friendlyError(e));
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const downloadAiImage = () => {
+    if (!aiBlob) return;
+    const url = URL.createObjectURL(aiBlob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${symbol}_${timeframe}_ai.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const copyAiImage = async () => {
+    if (!aiBlob) return;
+    if (typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) {
+      setAiError("Копирование картинки в буфер не поддерживается этим браузером — используйте «Скачать PNG».");
+      return;
+    }
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": aiBlob })]);
+      setAiError(null);
+      setAiCopied("image");
+    } catch {
+      setAiError("Браузер не разрешил скопировать PNG. На телефоне проще «Скачать PNG» или «Поделиться».");
+    }
+  };
+
+  const copyAiPrompt = async () => {
+    if (!aiPrompt) return;
+    const ok = await copyTextToClipboard(aiPrompt);
+    if (ok) {
+      setAiError(null);
+      setAiCopied("prompt");
+    } else {
+      setAiError("Не удалось скопировать промпт — выделите текст в поле и скопируйте вручную.");
+    }
+  };
+
+  const shareAiImage = async () => {
+    if (!aiBlob) return;
+    const file = new File([aiBlob], `${symbol}_${timeframe}_ai.png`, { type: "image/png" });
+    try {
+      if (navigator.canShare?.({ files: [file] })) {
+        await navigator.share({ files: [file], title: `${symbol} ${timeframe}`, text: "График для AI-разбора" });
+        setAiError(null);
+      } else {
+        setAiError("Системное «Поделиться» недоступно — скачайте PNG.");
+      }
+    } catch (e) {
+      if ((e as Error)?.name !== "AbortError") setAiError("Не удалось открыть «Поделиться».");
+    }
+  };
+
+  const applyAiAnswer = () => {
+    setAiError(null);
+    setAiApplied(null);
+    const { rec, error } = parseAiRecommendation(aiAnswer);
+    if (error || !rec) {
+      setAiRec(null);
+      setAiError(error ?? "Не удалось разобрать ответ.");
+      return;
+    }
+    setAiRec(rec);
+    if (rec.direction === "WAIT") {
+      setAiApplied("Claude советует воздержаться (WAIT) — форма не изменена.");
+      return;
+    }
+    if (rec.sl == null || rec.tp == null) {
+      setAiError("В ответе нет SL/TP.");
+      return;
+    }
+    const formBasis = orderType === "limit" && limitNum != null ? limitNum : currentPrice;
+    if (formBasis == null || formBasis <= 0) {
+      setAiError("Не удалось определить цену для расчёта процентов SL/TP. Задайте цену лимита или дождитесь текущей цены.");
+      return;
+    }
+    let nextSlPct: number;
+    let nextTpPct: number;
+    if (rec.direction === "LONG") {
+      if (!(rec.sl < formBasis)) {
+        setAiError(`SL $${fmtPrice(rec.sl)} должен быть ниже цены входа $${fmtPrice(formBasis)} для LONG.`);
+        return;
+      }
+      if (!(rec.tp > formBasis)) {
+        setAiError(`TP $${fmtPrice(rec.tp)} должен быть выше цены входа $${fmtPrice(formBasis)} для LONG.`);
+        return;
+      }
+      nextSlPct = ((formBasis - rec.sl) / formBasis) * 100;
+      nextTpPct = ((rec.tp - formBasis) / formBasis) * 100;
+    } else {
+      if (!(rec.sl > formBasis)) {
+        setAiError(`SL $${fmtPrice(rec.sl)} должен быть выше цены входа $${fmtPrice(formBasis)} для SHORT.`);
+        return;
+      }
+      if (!(rec.tp < formBasis)) {
+        setAiError(`TP $${fmtPrice(rec.tp)} должен быть ниже цены входа $${fmtPrice(formBasis)} для SHORT.`);
+        return;
+      }
+      nextSlPct = ((rec.sl - formBasis) / formBasis) * 100;
+      nextTpPct = ((formBasis - rec.tp) / formBasis) * 100;
+    }
+    if (!(nextSlPct > 0 && nextSlPct < 100 && nextTpPct > 0 && nextTpPct < 100)) {
+      setAiError("Получились некорректные % SL/TP — проверьте цены в ответе Claude.");
+      return;
+    }
+    setSide(rec.direction);
+    setSlPct(String(Number(nextSlPct.toFixed(4))));
+    setTpPct(String(Number(nextTpPct.toFixed(4))));
+    setAiApplied(`Подставлено: ${rec.direction}, SL ${nextSlPct.toFixed(2)}% ($${fmtPrice(rec.sl)}), TP ${nextTpPct.toFixed(2)}% ($${fmtPrice(rec.tp)}) от $${fmtPrice(formBasis)}. Проверьте вручную и отправьте ордер.`);
+    if (!orderBusy) setOrder(null);
+    setSubmitError(null);
+  };
   const formValid = modeEnabled && volumeNum != null && slNum != null && tpNum != null
     && limitValid
     && volumeNum > 0 && slNum > 0 && slNum < 100 && tpNum > 0 && tpNum < 100
@@ -991,6 +1441,22 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
         >
           {chartFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
         </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => {
+            if (chartFullscreen) setChartFullscreen(false);
+            void prepareAiAnalysis();
+          }}
+          disabled={aiBusy || loading || candles.length === 0}
+          className="border-violet-700/70 bg-violet-950/30 text-violet-200 hover:bg-violet-900/40"
+          title="Подготовить чистый скриншот и промпт для бесплатного разбора в Claude"
+        >
+          {aiBusy
+            ? <RefreshCw className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+            : <Sparkles className="mr-1.5 h-3.5 w-3.5" />}
+          AI-разбор
+        </Button>
         <div className="ml-auto flex flex-wrap items-center gap-2 text-xs">
           {currentPrice != null && (
             <span
@@ -1052,6 +1518,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
             currentPrice={currentPrice}
             limitPrice={orderType === "limit" ? limitNum : null}
             fullscreen={chartFullscreen}
+            svgOutRef={aiChartRef}
           />
         </>
       )}
@@ -1103,6 +1570,162 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
             </div>
           ) : (
             chartSection
+          )}
+
+          {!chartFullscreen && aiPanelOpen && (
+            <div className="rounded-xl border border-violet-700/60 bg-violet-950/20 p-3 sm:p-4">
+              <div className="flex flex-wrap items-center gap-2">
+                <Sparkles className="h-4 w-4 text-violet-300" />
+                <div className="text-sm font-semibold text-violet-100">AI-разбор в Claude (полуавтомат)</div>
+                <button
+                  type="button"
+                  onClick={() => setAiPanelOpen(false)}
+                  className="ml-auto rounded p-1 text-zinc-400 transition hover:bg-zinc-800 hover:text-white"
+                  title="Скрыть панель"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <p className="mt-1 text-[11px] text-zinc-400">
+                Бесплатно, без API: дашборд сам готовит чистый скриншот графика и промпт. Отправьте их в приложение Claude,
+                затем вставьте ответ сюда — направление и % SL/TP подставятся в форму. Ордер вы всё равно отправляете вручную.
+              </p>
+
+              {aiBusy && (
+                <div className="mt-3 flex items-center gap-2 text-xs text-violet-200">
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" /> Готовлю скриншот и промпт…
+                </div>
+              )}
+
+              {aiError && (
+                <div className="mt-2 rounded-md border border-red-800/70 bg-red-950/30 px-3 py-2 text-xs text-red-300">
+                  {aiError}
+                </div>
+              )}
+
+              {aiBlob && (
+                <>
+                  <div className="mt-3 grid gap-3 lg:grid-cols-2">
+                    <div className="space-y-2">
+                      <div className="text-xs font-semibold text-zinc-300">1. Скриншот</div>
+                      {aiImageUrl && (
+                        <img
+                          src={aiImageUrl}
+                          alt={`График ${symbol} ${timeframe}`}
+                          className="max-h-56 w-full rounded-md border border-zinc-700 bg-zinc-950 object-contain"
+                        />
+                      )}
+                      <div className="flex flex-wrap gap-2">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={downloadAiImage}
+                          className="border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+                        >
+                          <Download className="mr-1.5 h-3.5 w-3.5" /> Скачать PNG
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => void copyAiImage()}
+                          className="border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+                        >
+                          <Copy className="mr-1.5 h-3.5 w-3.5" />
+                          {aiCopied === "image" ? "PNG скопирован" : "Копировать PNG"}
+                        </Button>
+                        {canShareAi && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => void shareAiImage()}
+                            className="border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+                          >
+                            <Share2 className="mr-1.5 h-3.5 w-3.5" /> Поделиться
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="text-xs font-semibold text-zinc-300">2. Промпт</div>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => void copyAiPrompt()}
+                          className="border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+                        >
+                          <Copy className="mr-1.5 h-3.5 w-3.5" />
+                          {aiCopied === "prompt" ? "Промпт скопирован" : "Копировать промпт"}
+                        </Button>
+                      </div>
+                      <textarea
+                        readOnly
+                        value={aiPrompt}
+                        className="h-32 w-full resize-none rounded-md border border-zinc-700 bg-zinc-950/80 p-2 font-mono text-[10px] leading-relaxed text-zinc-300"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="mt-3 space-y-2 rounded-lg border border-zinc-800 bg-zinc-950/50 p-3">
+                    <label className="block text-xs font-semibold text-zinc-300" htmlFor="manual-ai-answer">
+                      3. Вставьте ответ Claude
+                    </label>
+                    <textarea
+                      id="manual-ai-answer"
+                      value={aiAnswer}
+                      onChange={(e) => {
+                        setAiAnswer(e.target.value);
+                        setAiApplied(null);
+                      }}
+                      placeholder='Например: {"direction":"LONG","entry":...,"sl":...,"tp":...,"confidence":0.7,"reason":"..."}'
+                      className="h-24 w-full resize-y rounded-md border border-zinc-700 bg-zinc-900 p-2 font-mono text-xs text-zinc-100 focus:border-violet-500 focus:outline-none"
+                    />
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        size="sm"
+                        onClick={applyAiAnswer}
+                        disabled={!aiAnswer.trim()}
+                        className="bg-violet-600 text-white hover:bg-violet-500"
+                      >
+                        <Sparkles className="mr-1.5 h-3.5 w-3.5" /> Разобрать и подставить SL/TP
+                      </Button>
+                      {aiRec && (
+                        <span className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+                          aiRec.direction === "LONG"
+                            ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                            : aiRec.direction === "SHORT"
+                              ? "border-red-500/40 bg-red-500/15 text-red-300"
+                              : "border-zinc-600 bg-zinc-800 text-zinc-300"
+                        }`}>
+                          {aiRec.direction}
+                        </span>
+                      )}
+                    </div>
+                    {aiRec && (
+                      <div className="rounded-md border border-zinc-800 bg-zinc-900/70 px-3 py-2 text-[11px] text-zinc-300">
+                        <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono">
+                          {aiRec.entry != null && <span>entry ${fmtPrice(aiRec.entry)}</span>}
+                          {aiRec.sl != null && <span className="text-red-300">SL ${fmtPrice(aiRec.sl)}</span>}
+                          {aiRec.tp != null && <span className="text-emerald-300">TP ${fmtPrice(aiRec.tp)}</span>}
+                          {aiRec.confidence != null && (
+                            <span className="text-zinc-400">confidence {Math.round(aiRec.confidence * 100)}%</span>
+                          )}
+                        </div>
+                        {aiRec.reason && <div className="mt-1 text-zinc-400">Причина: {aiRec.reason}</div>}
+                        {aiRec.invalidation && <div className="mt-0.5 text-amber-300/90">Отмена: {aiRec.invalidation}</div>}
+                      </div>
+                    )}
+                    {aiApplied && (
+                      <div className="rounded-md border border-emerald-700/60 bg-emerald-950/20 px-3 py-2 text-[11px] text-emerald-200">
+                        <CheckCircle2 className="mr-1 inline h-3.5 w-3.5" />
+                        {aiApplied}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
           )}
 
           {indicators && (
