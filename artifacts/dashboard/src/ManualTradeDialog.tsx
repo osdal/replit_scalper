@@ -179,10 +179,13 @@ const VOL_BOTTOM = 378;
 // ── AI semi-auto helpers (free: local screenshot + prompt, manual Claude chat) ──
 
 type AiDirection = "LONG" | "SHORT" | "WAIT";
+type AiOrderType = "market" | "limit";
 
 interface AiRecommendation {
   direction: AiDirection;
+  orderType: AiOrderType | null;
   entry: number | null;
+  limitPrice: number | null;
   sl: number | null;
   tp: number | null;
   confidence: number | null;
@@ -239,12 +242,14 @@ function buildAiPrompt({ symbol, timeframe, currentPrice, candles, indicators, t
     "",
     "Что нужно:",
     "1. Направление: LONG (покупка), SHORT (продажа) или WAIT (входить не стоит).",
-    "2. Конкретные абсолютные цены: entry (точка входа), sl (стоп-лосс), tp (тейк-профит).",
-    "3. Уровни должны соответствовать видимой структуре графика и текущей цене. Для LONG: sl < entry < tp. Для SHORT: tp < entry < sl.",
-    "4. Если входить не стоит — direction WAIT, entry/sl/tp null.",
+    "2. Тип ордера order_type: market (вход сразу по текущей цене) или limit (отложенный вход по цене entry).",
+    "3. Конкретные абсолютные цены: entry (точка входа), sl (стоп-лосс), tp (тейк-профит).",
+    "4. Для limit цена entry должна быть конкретной ценой лимита. Для market entry может совпадать с текущей ценой.",
+    "5. Уровни должны соответствовать видимой структуре графика и цене входа. Для LONG: sl < entry < tp. Для SHORT: tp < entry < sl.",
+    "6. Если входить не стоит — direction WAIT, order_type/entry/sl/tp null.",
     "",
     "Ответь СТРОГО одним JSON без markdown и без пояснений вокруг:",
-    '{"direction":"LONG|SHORT|WAIT","entry":123.45,"sl":120.0,"tp":130.0,"confidence":0.0,"reason":"кратко почему","invalidation":"условие отмены"}',
+    '{"direction":"LONG|SHORT|WAIT","order_type":"market|limit|null","entry":123.45,"sl":120.0,"tp":130.0,"confidence":0.0,"reason":"кратко почему","invalidation":"условие отмены"}',
     "Числа — обычные числа (не строки и не проценты). confidence — от 0 до 1.",
   );
   return lines.join("\n");
@@ -297,6 +302,18 @@ function normalizeAiDirection(v: unknown): AiDirection | null {
   return null;
 }
 
+function normalizeAiOrderType(v: unknown): AiOrderType | null {
+  const raw = String(v ?? "").trim().toLowerCase();
+  if (!raw) return null;
+  if (["limit", "limit_order", "лимит", "лимитный", "лимитная", "отложенный"].includes(raw)) return "limit";
+  if (["market", "market_order", "mkt", "рынок", "рыночный", "рыночная", "рыночная заявка", "по рынку"].includes(raw)) {
+    return "market";
+  }
+  if (raw.includes("limit") || raw.includes("лимит") || raw.includes("отложен")) return "limit";
+  if (raw.includes("market") || raw.includes("рын") || raw.includes("mkt")) return "market";
+  return null;
+}
+
 function parseAiPlainText(raw: string): { rec: AiRecommendation | null; error: string | null } {
   const upper = raw.toUpperCase();
   let direction: AiDirection | null = null;
@@ -328,6 +345,17 @@ function parseAiPlainText(raw: string): { rec: AiRecommendation | null; error: s
   const sl = findLabeled("стоп[- ]?лосс|стоп|stop[- ]?loss|stop|sl_price|slprice|sl");
   const tp = findLabeled("тейк[- ]?профит|тейк|take[- ]?profit|take|tp_price|tpprice|tp1|tp");
   const entry = findLabeled("цена\\s+входа|точка\\s+входа|entry_price|entryprice|вход|entry");
+  const limitPrice = findLabeled("цена\\s+лимита|лимитная\\s+цена|limit\\s+price|limit_price|limitprice");
+  const typeLabeled = raw.match(
+    /(?:тип\s+ордера|тип\s+заявки|order[_ ]?type)\s*[:=\-—]?\s*[*`"' ]*(лимит\w*|limit\w*|рынок|рыночн\w*|market\w*)/i,
+  );
+  let orderType = normalizeAiOrderType(typeLabeled?.[1] ?? null);
+  if (!orderType && direction !== "WAIT") {
+    const hasLimit = /(?:^|[^A-Za-zА-Яа-я])(?:лимит\w*|limit\w*)/i.test(raw);
+    const hasMarket = /(?:^|[^A-Za-zА-Яа-я])(?:рынок|рыночн\w*|market\w*|по\s+рынку)/i.test(raw);
+    if (hasLimit && !hasMarket) orderType = "limit";
+    else if (hasMarket && !hasLimit) orderType = "market";
+  }
   if (direction !== "WAIT" && (sl == null || tp == null)) {
     return {
       rec: null,
@@ -336,11 +364,21 @@ function parseAiPlainText(raw: string): { rec: AiRecommendation | null; error: s
         "Попросите Claude ответить строго JSON по схеме из промпта.",
     };
   }
+  if (direction !== "WAIT" && orderType === "limit" && (limitPrice ?? entry) == null) {
+    return {
+      rec: null,
+      error:
+        "Claude выбрал лимитный ордер, но в ответе нет цены лимита/entry. " +
+        "Попросите указать конкретную цену входа.",
+    };
+  }
   const reason = raw.replace(/\s+/g, " ").trim().slice(0, 600);
   return {
     rec: {
       direction,
+      orderType,
       entry,
+      limitPrice,
       sl,
       tp,
       confidence: null,
@@ -400,6 +438,13 @@ function parseAiRecommendation(raw: string): { rec: AiRecommendation | null; err
     const n = toAiNumber(obj.entry ?? obj.entry_price ?? obj.entryprice ?? obj.price);
     return n != null && n > 0 ? n : null;
   })();
+  const orderType = direction === "WAIT"
+    ? null
+    : normalizeAiOrderType(obj.order_type ?? obj.ordertype ?? obj.order ?? obj.type ?? obj.entry_type ?? obj.execution_type);
+  const limitPrice = (() => {
+    const n = toAiNumber(obj.limit_price ?? obj.limitprice ?? obj.entry_limit ?? obj.limit);
+    return n != null && n > 0 ? n : null;
+  })();
   const sl = toAiNumber(obj.sl ?? obj.stop_loss ?? obj.stoploss ?? obj.sl_price ?? obj.slprice ?? obj.stop);
   const tp = toAiNumber(
     obj.tp ?? obj.take_profit ?? obj.takeprofit ?? obj.tp_price ?? obj.tpprice ?? obj.tp1 ?? obj.target,
@@ -414,11 +459,19 @@ function parseAiRecommendation(raw: string): { rec: AiRecommendation | null; err
     if (sl == null || sl <= 0 || tp == null || tp <= 0) {
       return { rec: null, error: "Для LONG/SHORT нужны положительные абсолютные цены sl и tp." };
     }
+    if (orderType === "limit" && (limitPrice ?? entry) == null) {
+      return {
+        rec: null,
+        error: "Claude выбрал лимитный ордер, но не указал цену лимита/entry. Попросите указать конкретную цену входа.",
+      };
+    }
   }
   return {
     rec: {
       direction,
+      orderType,
       entry,
+      limitPrice,
       sl: sl != null && sl > 0 ? sl : null,
       tp: tp != null && tp > 0 ? tp : null,
       confidence: confidence != null && Number.isFinite(confidence) ? confidence : null,
@@ -1362,7 +1415,19 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
       setAiParseError("В ответе нет SL/TP.");
       return;
     }
-    const formBasis = orderType === "limit" && limitNum != null ? limitNum : currentPrice;
+    const nextOrderType: ManualOrderType = rec.orderType ?? orderType;
+    let nextLimitPrice: number | null = null;
+    if (nextOrderType === "limit") {
+      nextLimitPrice = rec.limitPrice ?? rec.entry ?? (orderType === "limit" ? limitNum : null);
+      if (nextLimitPrice == null || nextLimitPrice <= 0) {
+        setAiParseError(
+          "Claude выбрал лимитный ордер, но не указал цену лимита/entry. " +
+          "Попросите указать конкретную цену входа или введите её вручную.",
+        );
+        return;
+      }
+    }
+    const formBasis = nextOrderType === "limit" ? nextLimitPrice : currentPrice;
     if (formBasis == null || formBasis <= 0) {
       setAiParseError("Не удалось определить цену для расчёта процентов SL/TP. Задайте цену лимита или дождитесь текущей цены.");
       return;
@@ -1396,10 +1461,19 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
       setAiParseError("Получились некорректные % SL/TP — проверьте цены в ответе Claude.");
       return;
     }
+    if (nextOrderType === "limit" && nextLimitPrice != null) {
+      setOrderType("limit");
+      setLimitPrice(String(nextLimitPrice));
+    } else {
+      setOrderType("market");
+    }
     setSide(rec.direction);
     setSlPct(String(Number(nextSlPct.toFixed(4))));
     setTpPct(String(Number(nextTpPct.toFixed(4))));
-    setAiApplied(`Подставлено: ${rec.direction}, SL ${nextSlPct.toFixed(2)}% ($${fmtPrice(rec.sl)}), TP ${nextTpPct.toFixed(2)}% ($${fmtPrice(rec.tp)}) от $${fmtPrice(formBasis)}. Проверьте вручную и отправьте ордер.`);
+    const orderTypeText = nextOrderType === "limit"
+      ? `лимит $${fmtPrice(nextLimitPrice)}`
+      : "рынок";
+    setAiApplied(`Подставлено: ${rec.direction}, ${orderTypeText}, SL ${nextSlPct.toFixed(2)}% ($${fmtPrice(rec.sl)}), TP ${nextTpPct.toFixed(2)}% ($${fmtPrice(rec.tp)}) от $${fmtPrice(formBasis)}. Проверьте вручную и отправьте ордер.`);
     if (!orderBusy) setOrder(null);
     setSubmitError(null);
   };
@@ -1710,8 +1784,8 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
               </div>
               <p className="mt-1 text-[11px] text-zinc-400">
                 Бесплатно, без API: дашборд сам готовит чистый скриншот графика и промпт. Нажмите «Поделиться PNG + промпт»,
-                чтобы отправить их в приложение Claude одним действием, затем вставьте ответ сюда — направление и % SL/TP
-                подставятся в форму. Ордер вы всё равно отправляете вручную.
+                чтобы отправить их в приложение Claude одним действием, затем вставьте ответ сюда — направление, тип ордера
+                (рынок/лимит), цену лимита и % SL/TP дашборд подставит в форму. Объём вы задаёте сами; ордер отправляете вручную.
               </p>
 
               {aiBusy && (
@@ -1834,7 +1908,13 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                     {aiRec && (
                       <div className="rounded-md border border-zinc-800 bg-zinc-900/70 px-3 py-2 text-[11px] text-zinc-300">
                         <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono">
+                          {aiRec.orderType != null && (
+                            <span className={aiRec.orderType === "limit" ? "text-amber-300" : "text-sky-300"}>
+                              {aiRec.orderType === "limit" ? "LIMIT" : "MARKET"}
+                            </span>
+                          )}
                           {aiRec.entry != null && <span>entry ${fmtPrice(aiRec.entry)}</span>}
+                          {aiRec.limitPrice != null && <span className="text-amber-300">limit ${fmtPrice(aiRec.limitPrice)}</span>}
                           {aiRec.sl != null && <span className="text-red-300">SL ${fmtPrice(aiRec.sl)}</span>}
                           {aiRec.tp != null && <span className="text-emerald-300">TP ${fmtPrice(aiRec.tp)}</span>}
                           {aiRec.confidence != null && (
