@@ -1,5 +1,5 @@
-import { db, MANUAL_ORDERS_CREATE_SQL, MANUAL_ORDERS_MIGRATIONS } from "@workspace/db";
-import { sql } from "drizzle-orm";
+import { db, MANUAL_ORDERS_CREATE_SQL, MANUAL_ORDERS_MIGRATIONS, manualOrdersTable } from "@workspace/db";
+import { sql, eq } from "drizzle-orm";
 import { logger } from "./logger";
 
 /**
@@ -48,4 +48,64 @@ export async function cancelPendingManualOrders(note = "cancelled"): Promise<num
      WHERE status = 'claimed' AND cancel_requested = 0
   `);
   return Number((res as { rowsAffected?: number }).rowsAffected ?? 0);
+}
+
+/**
+ * Авто-отмена по времени (env MANUAL_ORDER_TTL_SEC — секунды; 0 или отсутствие
+ * — выключено). Простые заявки (status pending) со старым created_at
+ * переводятся в cancelled. Лимитные заявки, уже занятые ботом (claimed),
+ * получают cancel_requested=1 — бот снимет биржевой лимит и зафиксирует
+ * cancelled через ack.
+ */
+export async function sweepManualOrders(): Promise<void> {
+  await ensureManualOrdersTable();
+  let ttl = 0;
+  try {
+    ttl = Math.max(0, Number(process.env.MANUAL_ORDER_TTL_SEC ?? "0") || 0);
+  } catch {
+    ttl = 0;
+  }
+  if (!(ttl > 0)) return;
+  const rows = await db.select().from(manualOrdersTable);
+  const cutoff = Date.now() - ttl * 1000;
+  const nowIso = new Date().toISOString();
+  for (const row of rows) {
+    const created = Date.parse(row.created_at);
+    if (!Number.isFinite(created) || created >= cutoff) continue;
+    if (row.status === "pending") {
+      await db
+        .update(manualOrdersTable)
+        .set({
+          status: "cancelled",
+          note: row.note ?? "cancelled: ttl",
+          processed_at: nowIso,
+        })
+        .where(eq(manualOrdersTable.id, row.id));
+    } else if (row.status === "claimed" && (row.order_type || "market") === "limit") {
+      await db
+        .update(manualOrdersTable)
+        .set({ cancel_requested: 1 })
+        .where(eq(manualOrdersTable.id, row.id));
+    }
+  }
+}
+
+let sweepTimer: ReturnType<typeof setInterval> | null = null;
+
+/** Запускает периодический sweep (MANUAL_ORDER_SWEEP_SEC сек, по умолчанию 5). */
+export function startManualOrderSweep(): void {
+  if (sweepTimer) return;
+  const tick = () => { void sweepManualOrders().catch(() => {}); };
+  tick();
+  let sec = 5;
+  try {
+    sec = Math.max(1, Number(process.env.MANUAL_ORDER_SWEEP_SEC ?? "5") || 5);
+  } catch {
+    sec = 5;
+  }
+  const timer = setInterval(tick, sec * 1000);
+  if (typeof (timer as { unref?: () => void }).unref === "function") {
+    (timer as { unref?: () => void }).unref();
+  }
+  sweepTimer = timer;
 }

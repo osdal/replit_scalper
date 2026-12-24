@@ -41,6 +41,7 @@ import { syncBinanceTime } from "./grid-orders-lib";
 import { cleanupStaleGateFiles } from "./lib/banFiles";
 import { GATE_DIR, GATE_PREFIX } from "./lib/binanceBan";
 import { startBanMonitor } from "./lib/banMonitor";
+import { startManualOrderSweep } from "./lib/manualOrders";
 
 const execAsync = promisify(exec);
 const __filename = fileURLToPath(import.meta.url);
@@ -207,6 +208,8 @@ resetStaleRunningBots()
       }
       logger.info({ port }, "Server listening");
       stopGridEngine = startGridEngine();
+      // Авто-отмена простых ручных заявок по времени (env MANUAL_ORDER_TTL_SEC).
+      startManualOrderSweep();
       // Мониторинг бана Binance: одно Telegram-уведомление на каждый новый ban_until_ms.
       // Без TELEGRAM_BOT_TOKEN событие пишется в data/binance_ban_events_<env>.log.
       stopBanMonitor = startBanMonitor();

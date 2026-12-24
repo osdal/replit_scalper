@@ -6,7 +6,7 @@ import ManualTradeDialog from "./ManualTradeDialog";
 import LivePanel from "./LivePanel";
 import OpsControl from "./OpsControl";
 import { fmtKyiv, fmtKyivTime } from "./lib/kyivTime";
-import { fetchBots, fetchTrades, fetchStats, fetchDrawdown, fetchOpenTradesCount, startBot, stopBot, killBot, deleteBot, syncBinance, runBacktest, clearTrades, refreshBots, stopAllBots, clearRecoveryChains, healthz, updateConfig, closeAllAndReset, internalMe, internalStatement, internalTopUp, registrationUsers, registrationStats, registrationSetStatus, registrationDeleteUser, registrationSettings, registrationSetGift, internalClientDetail, internalSetBalance, internalSaveKeys, internalDeleteKeys, fetchPositions, fetchIndicators, type PositionView, type ClientDetail, type RegisteredUser, type RegistrationStats, type MarketIndicator, scalePreview, scaleExecute, scaleReducePreview, scaleReduceExecute, type ScaleResult, fetchAutoMode, setAutoMode, type AutoModeState, type FleetMode } from "./hooks/useApi";
+import { fetchBots, fetchTrades, fetchStats, fetchDrawdown, fetchOpenTradesCount, startBot, stopBot, killBot, deleteBot, syncBinance, runBacktest, clearTrades, refreshBots, stopAllBots, clearRecoveryChains, healthz, updateConfig, closeAllAndReset, internalMe, internalStatement, internalTopUp, registrationUsers, registrationStats, registrationSetStatus, registrationDeleteUser, registrationSettings, registrationSetGift, internalClientDetail, internalSetBalance, internalSaveKeys, internalDeleteKeys, fetchPositions, fetchIndicators, type PositionView, type ClientDetail, type RegisteredUser, type RegistrationStats, type MarketIndicator, scalePreview, scaleExecute, scaleReducePreview, scaleReduceExecute, type ScaleResult, fetchAutoMode, setAutoMode, type AutoModeState, type FleetMode, fetchManualOrders, cancelManualOrder, type ManualOrder } from "./hooks/useApi";
 import { Card, CardContent, CardHeader, CardTitle } from "./components/ui/card";
 import { Badge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
@@ -1369,6 +1369,31 @@ export default function Dashboard() {
       // localStorage может быть недоступен — работаем без восстановления.
     }
   }, [manualSymbol]);
+
+  // Список ручных ордеров (включая лимитные) с удалением вручную.
+  const [manualOrders, setManualOrders] = useState<ManualOrder[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const r = await fetchManualOrders(undefined, 100);
+        if (!cancelled && Array.isArray(r.orders)) setManualOrders(r.orders);
+      } catch {
+        // API может быть недоступен — список молча пуст.
+      }
+    };
+    void load();
+    const id = window.setInterval(load, 5000);
+    return () => { cancelled = true; window.clearInterval(id); };
+  }, []);
+  const cancelManualOrderById = async (id: number) => {
+    try {
+      const r = await cancelManualOrder(id);
+      setManualOrders((prev) => prev.map((o) => (o.id === id ? r.order : o)));
+    } catch {
+      // Игнорируем: кнопка удаления для текущего состояния.
+    }
+  };
   // Inline backtest state
   const [btSymbol, setBtSymbol] = useState("BTCUSDT");
   const [btStartDate, setBtStartDate] = useState("2024-01-01");
@@ -2409,6 +2434,63 @@ export default function Dashboard() {
               </span>
             </button>
           </div>
+        </div>
+      </div>
+
+      {/* Ручные ордера: все заявки ручного входа (включая лимитные),
+          с кнопкой удаления. Лимитные дополнительно удаляются автоматически
+          по правилам (цена/время). */}
+      <div className="mb-5 overflow-hidden rounded-2xl border border-zinc-700 bg-zinc-900/80 shadow-xl">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-3 py-2">
+          <div className="text-sm font-semibold text-white">Ручные ордера</div>
+          <span className="text-[11px] text-zinc-400">
+            Лимитные ордера можно удалить здесь; они также удаляются автоматически (по цене или времени).
+          </span>
+        </div>
+        <div className="max-h-72 overflow-y-auto">
+          <table className="w-full text-sm">
+            <thead className="sticky top-0 bg-zinc-900">
+              <tr>
+                <th className="px-3 py-2 text-left text-xs text-zinc-500">ID</th>
+                <th className="px-3 py-2 text-left text-xs text-zinc-500">Символ</th>
+                <th className="px-3 py-2 text-left text-xs text-zinc-500">Side</th>
+                <th className="px-3 py-2 text-left text-xs text-zinc-500">Тип</th>
+                <th className="px-3 py-2 text-right text-xs text-zinc-500">Лимит</th>
+                <th className="px-3 py-2 text-left text-xs text-zinc-500">Статус</th>
+                <th className="px-3 py-2 text-left text-xs text-zinc-500">Примечание</th>
+                <th className="px-3 py-2 text-right text-xs text-zinc-500">Действие</th>
+              </tr>
+            </thead>
+            <tbody>
+              {manualOrders.map((o) => (
+                <tr key={o.id} className="border-b border-zinc-800/50">
+                  <td className="px-3 py-2 font-mono text-xs text-zinc-400">{o.id}</td>
+                  <td className="px-3 py-2 text-xs text-zinc-300">{o.symbol}</td>
+                  <td className="px-3 py-2 text-xs text-zinc-300">{o.side}</td>
+                  <td className="px-3 py-2 text-xs text-zinc-300">{o.order_type === "limit" ? "limit" : "market"}</td>
+                  <td className="px-3 py-2 text-right font-mono text-xs text-zinc-300">{o.order_type === "limit" && o.limit_price != null ? fmt(o.limit_price) : "—"}</td>
+                  <td className="px-3 py-2 text-xs text-zinc-300">
+                    {o.status === "pending" ? "Ожидание" : o.status === "claimed" ? "Выполняется" : o.status === "done" ? "Готово" : o.status === "failed" ? "Не выполнен" : "Отменён"}
+                  </td>
+                  <td className="px-3 py-2 text-xs text-zinc-400">{o.note ?? "—"}</td>
+                  <td className="px-3 py-2 text-right">
+                    {(o.status === "pending" || o.status === "claimed") && (
+                      <button
+                        type="button"
+                        onClick={() => void cancelManualOrderById(o.id)}
+                        className="rounded border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300 transition hover:bg-zinc-800"
+                      >
+                        Отменить
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+              {manualOrders.length === 0 && (
+                <tr><td colSpan={8} className="px-3 py-4 text-center text-xs text-zinc-500">Ручные ордера нет</td></tr>
+              )}
+            </tbody>
+          </table>
         </div>
       </div>
 

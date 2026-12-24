@@ -5741,6 +5741,29 @@ async def _run_live_or_paper(
                             return True
                     except Exception as exc:
                         log.debug(f"[MANUAL] limit cancel check failed: {exc}")
+                    # Авто-отмена по цене: для лимитного входа, если текущая
+                    # рыночная цена достигла/пересекла границу SL/TP плана
+                    # (LONG: цена упала до/ниже SL; SHORT: выросла до/выше TP),
+                    # лимит не сработает по заданной цене — отменяем заявку.
+                    if order_type != "limit" or limit_price is None:
+                        return False
+                    try:
+                        cur_px = await _latest_price()
+                        if not cur_px or cur_px <= 0:
+                            return False
+                        lp = float(limit_price)
+                        if lp <= 0:
+                            return False
+                        if side == "LONG":
+                            sl_px = lp * (1.0 - sl_pct / 100.0)
+                            if cur_px <= sl_px:
+                                return True
+                        else:
+                            tp_px = lp * (1.0 - tp_pct / 100.0)
+                            if cur_px >= tp_px:
+                                return True
+                    except Exception as exc:
+                        log.debug(f"[MANUAL] limit price check failed: {exc}")
                     return False
 
                 # Ещё одна свежая проверка прямо перед ордером: за время
