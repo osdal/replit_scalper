@@ -285,38 +285,125 @@ function toAiNumber(v: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-function parseAiRecommendation(raw: string): { rec: AiRecommendation | null; error: string | null } {
-  const block = extractJsonBlock(raw);
-  if (!block) {
+function normalizeAiDirection(v: unknown): AiDirection | null {
+  const raw = String(v ?? "").trim().toUpperCase();
+  if (!raw) return null;
+  if (["LONG", "BUY", "UP", "БЫЧИЙ", "ПОКУПКА", "ЛОНГ"].includes(raw)) return "LONG";
+  if (["SHORT", "SELL", "DOWN", "МЕДВЕЖИЙ", "ПРОДАЖА", "ШОРТ"].includes(raw)) return "SHORT";
+  if (["WAIT", "NONE", "NO_TRADE", "NO TRADE", "HOLD", "FLAT", "ЖДАТЬ", "НЕТ"].includes(raw)) return "WAIT";
+  if (raw.includes("WAIT") || raw.includes("ЖДАТЬ") || raw.includes("ВОЗДЕРЖ")) return "WAIT";
+  if (raw.includes("LONG") || raw.includes("BUY") || raw.includes("ПОКУП") || raw.includes("ЛОНГ")) return "LONG";
+  if (raw.includes("SHORT") || raw.includes("SELL") || raw.includes("ПРОДАЖ") || raw.includes("ШОРТ")) return "SHORT";
+  return null;
+}
+
+function parseAiPlainText(raw: string): { rec: AiRecommendation | null; error: string | null } {
+  const upper = raw.toUpperCase();
+  let direction: AiDirection | null = null;
+  if (/\b(WAIT|HOLD|FLAT|ЖДАТЬ|ВОЗДЕРЖАТЬСЯ)\b/.test(upper) || /НЕ\s+ВХОДИТЬ/.test(upper)) {
+    direction = "WAIT";
+  } else {
+    const isLong = /\b(LONG|BUY|ПОКУПКА|ЛОНГ|БЫЧИЙ)\b/.test(upper);
+    const isShort = /\b(SHORT|SELL|ПРОДАЖА|ШОРТ|МЕДВЕЖИЙ)\b/.test(upper);
+    if (isLong && !isShort) direction = "LONG";
+    else if (isShort && !isLong) direction = "SHORT";
+  }
+  if (!direction) {
     return {
       rec: null,
-      error: "В ответе не найден JSON. Попросите Claude ответить строго по схеме из промпта.",
+      error: "В ответе не найден JSON, и не удалось определить направление (LONG/SHORT/WAIT). Попросите Claude ответить строго JSON по схеме из промпта.",
     };
   }
+  const num = "([0-9]+(?:[.,][0-9]+)?)";
+  const findLabeled = (labels: string): number | null => {
+    const re = new RegExp(
+      `(?:^|[^A-Za-zА-Яа-я])(?:${labels})[^0-9\\n]{0,20}${num}(?![\\s]*%)`,
+      "i",
+    );
+    const m = raw.match(re);
+    if (!m) return null;
+    const n = toAiNumber(m[1]);
+    return n != null && n > 0 ? n : null;
+  };
+  const sl = findLabeled("стоп[- ]?лосс|стоп|stop[- ]?loss|stop|sl_price|slprice|sl");
+  const tp = findLabeled("тейк[- ]?профит|тейк|take[- ]?profit|take|tp_price|tpprice|tp1|tp");
+  const entry = findLabeled("цена\\s+входа|точка\\s+входа|entry_price|entryprice|вход|entry");
+  if (direction !== "WAIT" && (sl == null || tp == null)) {
+    return {
+      rec: null,
+      error:
+        "В ответе не найден JSON, а в тексте не удалось найти абсолютные цены SL/TP. " +
+        "Попросите Claude ответить строго JSON по схеме из промпта.",
+    };
+  }
+  const reason = raw.replace(/\s+/g, " ").trim().slice(0, 600);
+  return {
+    rec: {
+      direction,
+      entry,
+      sl,
+      tp,
+      confidence: null,
+      reason: direction === "WAIT" ? reason : "",
+      invalidation: "",
+    },
+    error: null,
+  };
+}
+
+function parseAiRecommendation(raw: string): { rec: AiRecommendation | null; error: string | null } {
+  const block = extractJsonBlock(raw);
+  if (!block) return parseAiPlainText(raw);
   let parsed: unknown;
   try {
     parsed = JSON.parse(block);
   } catch {
-    return { rec: null, error: "Не удалось разобрать JSON из ответа. Проверьте, что Claude вернул валидный JSON." };
+    try {
+      const loose = block
+        .replace(/[“”]/g, '"')
+        .replace(/[‘’]/g, "'")
+        .replace(/,\s*([}\]])/g, "$1");
+      parsed = JSON.parse(loose);
+    } catch {
+      const fallback = parseAiPlainText(raw);
+      if (fallback.rec) return fallback;
+      return {
+        rec: null,
+        error:
+          "Не удалось разобрать JSON из ответа. Попросите Claude вернуть строго валидный JSON " +
+          "по схеме из промпта (без markdown и пояснений).",
+      };
+    }
   }
   if (!parsed || typeof parsed !== "object") {
-    return { rec: null, error: "Ответ не является JSON-объектом." };
+    return parseAiPlainText(raw);
   }
-  const obj = parsed as Record<string, unknown>;
-  const rawDir = String(obj.direction ?? obj.side ?? obj.signal ?? obj.bias ?? "").trim().toUpperCase();
-  let direction: AiDirection | null = null;
-  if (["LONG", "BUY", "UP", "БЫЧИЙ", "ПОКУПКА", "ЛОНГ"].includes(rawDir)) direction = "LONG";
-  else if (["SHORT", "SELL", "DOWN", "МЕДВЕЖИЙ", "ПРОДАЖА", "ШОРТ"].includes(rawDir)) direction = "SHORT";
-  else if (["WAIT", "NONE", "NO_TRADE", "HOLD", "FLAT", "ЖДАТЬ", "НЕТ"].includes(rawDir)) direction = "WAIT";
+  const rawObj = parsed as Record<string, unknown>;
+  let obj: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rawObj)) {
+    obj[k.trim().toLowerCase().replace(/[\s-]+/g, "_")] = v;
+  }
+  const nested = obj.recommendation ?? obj.result ?? obj.signal_data;
+  if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+    const merged: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(nested as Record<string, unknown>)) {
+      merged[k.trim().toLowerCase().replace(/[\s-]+/g, "_")] = v;
+    }
+    obj = { ...obj, ...merged };
+  }
+  const direction = normalizeAiDirection(obj.direction ?? obj.side ?? obj.signal ?? obj.bias);
   if (!direction) {
+    const rawDir = String(obj.direction ?? obj.side ?? obj.signal ?? obj.bias ?? "").trim();
     return { rec: null, error: `Не распознано направление: "${rawDir || "пусто"}". Ожидается LONG, SHORT или WAIT.` };
   }
   const entry = (() => {
-    const n = toAiNumber(obj.entry ?? obj.entry_price ?? obj.entryPrice ?? obj.price);
+    const n = toAiNumber(obj.entry ?? obj.entry_price ?? obj.entryprice ?? obj.price);
     return n != null && n > 0 ? n : null;
   })();
-  const sl = toAiNumber(obj.sl ?? obj.stop_loss ?? obj.stopLoss ?? obj.sl_price ?? obj.stop);
-  const tp = toAiNumber(obj.tp ?? obj.take_profit ?? obj.takeProfit ?? obj.tp_price ?? obj.tp1 ?? obj.target);
+  const sl = toAiNumber(obj.sl ?? obj.stop_loss ?? obj.stoploss ?? obj.sl_price ?? obj.slprice ?? obj.stop);
+  const tp = toAiNumber(
+    obj.tp ?? obj.take_profit ?? obj.takeprofit ?? obj.tp_price ?? obj.tpprice ?? obj.tp1 ?? obj.target,
+  );
   let confidence = toAiNumber(obj.confidence ?? obj.conf);
   if (confidence != null && confidence > 1 && confidence <= 100) confidence /= 100;
   const reasonRaw = obj.reason ?? obj.reasons ?? obj.rationale ?? obj.comment ?? "";
@@ -923,6 +1010,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   const [aiPrompt, setAiPrompt] = useState("");
   const [aiAnswer, setAiAnswer] = useState("");
   const [aiError, setAiError] = useState<string | null>(null);
+  const [aiParseError, setAiParseError] = useState<string | null>(null);
   const [aiCopied, setAiCopied] = useState<"image" | "prompt" | null>(null);
   const [aiRec, setAiRec] = useState<AiRecommendation | null>(null);
   const [aiApplied, setAiApplied] = useState<string | null>(null);
@@ -1122,6 +1210,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
     setAiPanelOpen(true);
     setAiBusy(true);
     setAiError(null);
+    setAiParseError(null);
     setAiCopied(null);
     setAiRec(null);
     setAiApplied(null);
@@ -1256,12 +1345,12 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   };
 
   const applyAiAnswer = () => {
-    setAiError(null);
+    setAiParseError(null);
     setAiApplied(null);
     const { rec, error } = parseAiRecommendation(aiAnswer);
     if (error || !rec) {
       setAiRec(null);
-      setAiError(error ?? "Не удалось разобрать ответ.");
+      setAiParseError(error ?? "Не удалось разобрать ответ.");
       return;
     }
     setAiRec(rec);
@@ -1270,41 +1359,41 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
       return;
     }
     if (rec.sl == null || rec.tp == null) {
-      setAiError("В ответе нет SL/TP.");
+      setAiParseError("В ответе нет SL/TP.");
       return;
     }
     const formBasis = orderType === "limit" && limitNum != null ? limitNum : currentPrice;
     if (formBasis == null || formBasis <= 0) {
-      setAiError("Не удалось определить цену для расчёта процентов SL/TP. Задайте цену лимита или дождитесь текущей цены.");
+      setAiParseError("Не удалось определить цену для расчёта процентов SL/TP. Задайте цену лимита или дождитесь текущей цены.");
       return;
     }
     let nextSlPct: number;
     let nextTpPct: number;
     if (rec.direction === "LONG") {
       if (!(rec.sl < formBasis)) {
-        setAiError(`SL $${fmtPrice(rec.sl)} должен быть ниже цены входа $${fmtPrice(formBasis)} для LONG.`);
+        setAiParseError(`SL $${fmtPrice(rec.sl)} должен быть ниже цены входа $${fmtPrice(formBasis)} для LONG.`);
         return;
       }
       if (!(rec.tp > formBasis)) {
-        setAiError(`TP $${fmtPrice(rec.tp)} должен быть выше цены входа $${fmtPrice(formBasis)} для LONG.`);
+        setAiParseError(`TP $${fmtPrice(rec.tp)} должен быть выше цены входа $${fmtPrice(formBasis)} для LONG.`);
         return;
       }
       nextSlPct = ((formBasis - rec.sl) / formBasis) * 100;
       nextTpPct = ((rec.tp - formBasis) / formBasis) * 100;
     } else {
       if (!(rec.sl > formBasis)) {
-        setAiError(`SL $${fmtPrice(rec.sl)} должен быть выше цены входа $${fmtPrice(formBasis)} для SHORT.`);
+        setAiParseError(`SL $${fmtPrice(rec.sl)} должен быть выше цены входа $${fmtPrice(formBasis)} для SHORT.`);
         return;
       }
       if (!(rec.tp < formBasis)) {
-        setAiError(`TP $${fmtPrice(rec.tp)} должен быть ниже цены входа $${fmtPrice(formBasis)} для SHORT.`);
+        setAiParseError(`TP $${fmtPrice(rec.tp)} должен быть ниже цены входа $${fmtPrice(formBasis)} для SHORT.`);
         return;
       }
       nextSlPct = ((rec.sl - formBasis) / formBasis) * 100;
       nextTpPct = ((formBasis - rec.tp) / formBasis) * 100;
     }
     if (!(nextSlPct > 0 && nextSlPct < 100 && nextTpPct > 0 && nextTpPct < 100)) {
-      setAiError("Получились некорректные % SL/TP — проверьте цены в ответе Claude.");
+      setAiParseError("Получились некорректные % SL/TP — проверьте цены в ответе Claude.");
       return;
     }
     setSide(rec.direction);
@@ -1711,6 +1800,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                       onChange={(e) => {
                         setAiAnswer(e.target.value);
                         setAiApplied(null);
+                        setAiParseError(null);
                       }}
                       placeholder='Например: {"direction":"LONG","entry":...,"sl":...,"tp":...,"confidence":0.7,"reason":"..."}'
                       className="h-24 w-full resize-y rounded-md border border-zinc-700 bg-zinc-900 p-2 font-mono text-xs text-zinc-100 focus:border-violet-500 focus:outline-none"
@@ -1736,6 +1826,11 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                         </span>
                       )}
                     </div>
+                    {aiParseError && (
+                      <div className="rounded-md border border-red-800/70 bg-red-950/30 px-3 py-2 text-xs text-red-300">
+                        {aiParseError}
+                      </div>
+                    )}
                     {aiRec && (
                       <div className="rounded-md border border-zinc-800 bg-zinc-900/70 px-3 py-2 text-[11px] text-zinc-300">
                         <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono">
