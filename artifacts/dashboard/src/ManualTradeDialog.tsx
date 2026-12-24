@@ -171,6 +171,7 @@ const VOL_BOTTOM = 378;
 
 function CandleChart({ candles, slPrice, tpPrice, fullscreen }: { candles: MarketCandle[]; slPrice?: number | null; tpPrice?: number | null; fullscreen?: boolean }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [hoverPrice, setHoverPrice] = useState<number | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
 
   const visible = useMemo(() => candles.slice(-80), [candles]);
@@ -217,14 +218,26 @@ function CandleChart({ candles, slPrice, tpPrice, fullscreen }: { candles: Marke
   const onMove = (e: ReactMouseEvent<SVGSVGElement>) => {
     if (!geom || !svgRef.current) return;
     const rect = svgRef.current.getBoundingClientRect();
-    if (rect.width <= 0) return;
+    if (rect.width <= 0 || rect.height <= 0) return;
     const px = ((e.clientX - rect.left) / rect.width) * VIEW_W;
+    const py = ((e.clientY - rect.top) / rect.height) * VIEW_H;
+
+    // Вертикальная линия — по ближайшей свече под курсором.
     const rel = (px - PAD_L) / geom.step;
     if (rel < 0 || rel >= visible.length) {
       setHoverIdx(null);
-      return;
+    } else {
+      setHoverIdx(Math.max(0, Math.min(visible.length - 1, Math.floor(rel))));
     }
-    setHoverIdx(Math.max(0, Math.min(visible.length - 1, Math.floor(rel))));
+
+    // Горизонтальная линия — точно по цене под курсором (без привязки к свече).
+    if (py < PRICE_TOP || py > PRICE_BOTTOM) {
+      setHoverPrice(null);
+    } else {
+      const ratio = (py - PRICE_TOP) / (PRICE_BOTTOM - PRICE_TOP);
+      const price = geom.yMax - ratio * (geom.yMax - geom.yMin);
+      setHoverPrice(Math.min(geom.yMax, Math.max(geom.yMin, price)));
+    }
   };
 
   if (!geom || visible.length === 0) {
@@ -235,7 +248,8 @@ function CandleChart({ candles, slPrice, tpPrice, fullscreen }: { candles: Marke
     );
   }
 
-  const gridPrices = Array.from({ length: 5 }, (_, i) => geom.yMin + ((geom.yMax - geom.yMin) * i) / 4);
+  // Больше отметок цены на оси (9 значений вместо 5), чтобы уровни читались точнее.
+  const gridPrices = Array.from({ length: 9 }, (_, i) => geom.yMin + ((geom.yMax - geom.yMin) * i) / 8);
   const bbUpper = visible
     .map((c, i) => (c.bb_upper != null ? `${geom.x(i)},${geom.y(c.bb_upper)}` : null))
     .filter(Boolean)
@@ -258,6 +272,12 @@ function CandleChart({ candles, slPrice, tpPrice, fullscreen }: { candles: Marke
     .join(" ");
   const bodyW = Math.max(2, geom.step * 0.62);
   const active = hoverIdx != null ? visible[hoverIdx] : visible[visible.length - 1];
+  const hoverY = hoverPrice != null ? geom.y(hoverPrice) : null;
+  const hoverTagW = 78;
+  const hoverTagH = 18;
+  const hoverTagY = hoverY != null
+    ? Math.max(PRICE_TOP, Math.min(hoverY - hoverTagH / 2, PRICE_BOTTOM - hoverTagH))
+    : null;
 
   return (
     <div className={fullscreen ? "flex min-h-0 flex-1 flex-col" : undefined}>
@@ -284,7 +304,10 @@ function CandleChart({ candles, slPrice, tpPrice, fullscreen }: { candles: Marke
           preserveAspectRatio={fullscreen ? "none" : "xMidYMid meet"}
           className={fullscreen ? "h-full w-full touch-none select-none" : "h-auto w-full touch-none select-none"}
           onMouseMove={onMove}
-          onMouseLeave={() => setHoverIdx(null)}
+          onMouseLeave={() => {
+            setHoverIdx(null);
+            setHoverPrice(null);
+          }}
         >
           {gridPrices.map((p) => (
             <g key={p}>
@@ -384,6 +407,40 @@ function CandleChart({ candles, slPrice, tpPrice, fullscreen }: { candles: Marke
               strokeDasharray="3 3"
               strokeWidth={1}
             />
+          )}
+          {hoverY != null && hoverPrice != null && (
+            <g>
+              <line
+                x1={geom.plotL}
+                x2={geom.plotR}
+                y1={hoverY}
+                y2={hoverY}
+                stroke="#e4e4e7"
+                strokeDasharray="3 3"
+                strokeWidth={1}
+                opacity={0.85}
+              />
+              <rect
+                x={geom.plotR - hoverTagW - 2}
+                y={hoverTagY ?? hoverY}
+                width={hoverTagW}
+                height={hoverTagH}
+                rx={3}
+                fill="#18181b"
+                stroke="#71717a"
+                strokeWidth={0.8}
+              />
+              <text
+                x={geom.plotR - hoverTagW / 2 - 2}
+                y={(hoverTagY ?? hoverY) + 12.5}
+                textAnchor="middle"
+                fontSize="10"
+                fill="#fafafa"
+                fontFamily="monospace"
+              >
+                {fmtPrice(hoverPrice)}
+              </text>
+            </g>
           )}
 
           {[0, Math.floor(visible.length / 2), visible.length - 1].map((idx, pos) => {
