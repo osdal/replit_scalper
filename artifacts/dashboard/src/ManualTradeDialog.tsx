@@ -14,8 +14,10 @@ import { Button } from "./components/ui/button";
 import { Badge } from "./components/ui/badge";
 import {
   createManualOrder,
+  fetchBot,
   fetchManualOrder,
   fetchMarketCandles,
+  fetchTrades,
   type ManualOrder,
   type ManualOrderSide,
   type MarketCandle,
@@ -27,6 +29,85 @@ const TIMEFRAMES: MarketTimeframe[] = ["5m", "15m", "1h", "4h", "1d"];
 const DEFAULT_SL_PCT = 0.5;
 const DEFAULT_TP_PCT = 1.0;
 const DEFAULT_VOLUME_USD = 10;
+
+interface OpenTradeRow {
+  id: number;
+  symbol?: string | null;
+  direction?: string | null;
+  entry_price?: number | null;
+  qty?: number | null;
+  sl_price?: number | null;
+  tp1_price?: number | null;
+  tp2_price?: number | null;
+  is_open?: boolean | number | null;
+  status?: string | null;
+  exit_reason?: string | null;
+  entry_time?: string | null;
+  preset?: string | null;
+  chain_depth?: number | null;
+  cycle_pnl?: number | null;
+}
+
+interface BotPositionRow {
+  direction?: string | null;
+  entry_price?: number | null;
+  sl_price?: number | null;
+  tp1_price?: number | null;
+  tp2_price?: number | null;
+  remaining_qty?: number | null;
+  tp1_hit?: boolean | null;
+}
+
+function positivePrice(v: unknown): number | null {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function isOpenTrade(t: OpenTradeRow): boolean {
+  const open = t.is_open === true || Number(t.is_open) === 1;
+  const status = String(t.status ?? "").toLowerCase();
+  return open && status !== "rejected" && status !== "closed";
+}
+
+/** Позиция бота относится к той же ноге, что и открытая строка trades. */
+function positionMatchesTrade(pos: BotPositionRow | null, trade: OpenTradeRow): boolean {
+  if (!pos) return false;
+  const pd = String(pos.direction ?? "").toUpperCase();
+  const td = String(trade.direction ?? "").toUpperCase();
+  if (!pd || pd !== td) return false;
+  const pe = Number(pos.entry_price ?? 0);
+  const te = Number(trade.entry_price ?? 0);
+  if (!(pe > 0) || !(te > 0)) return false;
+  return Math.abs(pe - te) <= Math.max(Math.abs(te) * 1e-4, 1e-9);
+}
+
+function parseBotPosition(raw: unknown): BotPositionRow | null {
+  if (!raw) return null;
+  let obj: unknown = raw;
+  if (typeof obj === "string") {
+    try { obj = JSON.parse(obj); } catch { return null; }
+  }
+  if (typeof obj !== "object" || obj === null) return null;
+  return obj as BotPositionRow;
+}
+
+/** Отпечаток активной ноги: меняется при reverse (direction/entry/SL/TP/qty/нога). */
+function tradeLegSignature(t: OpenTradeRow | null): string | null {
+  if (!t) return null;
+  return [
+    t.id,
+    t.direction ?? "",
+    t.entry_price ?? "",
+    t.qty ?? "",
+    t.sl_price ?? "",
+    t.tp1_price ?? "",
+    t.tp2_price ?? "",
+    t.status ?? "",
+    t.chain_depth ?? "",
+    t.entry_time ?? "",
+    t.cycle_pnl ?? "",
+  ].join("|");
+}
 
 function fmtPrice(n: number | null | undefined, digits?: number): string {
   if (n == null || !Number.isFinite(n)) return "—";
@@ -354,6 +435,11 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [order, setOrder] = useState<ManualOrder | null>(null);
+  const [activeTrade, setActiveTrade] = useState<OpenTradeRow | null>(null);
+  const [botPosition, setBotPosition] = useState<BotPositionRow | null>(null);
+  const legSigRef = useRef<string | null | undefined>(undefined);
+  const timeframeRef = useRef(timeframe);
+  timeframeRef.current = timeframe;
   const onOpenedRef = useRef(onOpened);
   onOpenedRef.current = onOpened;
 
@@ -373,10 +459,86 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
     }
   };
 
+  const loadCandlesRef = useRef(loadCandles);
+  loadCandlesRef.current = loadCandles;
+
   useEffect(() => {
     void loadCandles(timeframe);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [symbol, timeframe]);
+
+  // Активная нога по строке trades. PositionTracker.update_open_trade патчит
+  // ту же строку при каждом reverse (direction/entry/SL/TP/qty), поэтому
+  // опрос /trades даёт новую ногу быстрее, чем heartbeat позиции бота.
+  useEffect(() => {
+    let cancelled = false;
+    let inFlight = false;
+    legSigRef.current = undefined;
+    setActiveTrade(null);
+    setBotPosition(null);
+
+    const poll = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const [tradesRes, botRes] = await Promise.allSettled([
+          fetchTrades(symbol, 20),
+          fetchBot(symbol),
+        ]);
+        if (cancelled) return;
+        if (botRes.status === "fulfilled") {
+          const nextPos = parseBotPosition(botRes.value?.position);
+          setBotPosition((prev) => {
+            if (!prev && !nextPos) return prev;
+            if (!prev || !nextPos) return nextPos;
+            const same =
+              prev.direction === nextPos.direction &&
+              prev.entry_price === nextPos.entry_price &&
+              prev.sl_price === nextPos.sl_price &&
+              prev.tp1_price === nextPos.tp1_price &&
+              prev.tp2_price === nextPos.tp2_price &&
+              prev.remaining_qty === nextPos.remaining_qty &&
+              Boolean(prev.tp1_hit) === Boolean(nextPos.tp1_hit);
+            return same ? prev : nextPos;
+          });
+        }
+        if (tradesRes.status === "fulfilled") {
+          const resp = tradesRes.value as { trades?: OpenTradeRow[] } | null;
+          const rows = Array.isArray(resp?.trades) ? resp.trades : [];
+          const openTrades = rows
+            .filter(isOpenTrade)
+            .sort((a, b) => {
+              const ta = String(a.entry_time ?? "");
+              const tb = String(b.entry_time ?? "");
+              if (ta !== tb) return tb.localeCompare(ta);
+              return Number(b.id) - Number(a.id);
+            });
+          const openTrade = openTrades[0] ?? null;
+          const sig = tradeLegSignature(openTrade);
+          const prevSig = legSigRef.current;
+          legSigRef.current = sig;
+          setActiveTrade((prev) => (tradeLegSignature(prev) === sig ? prev : openTrade));
+          // Появилась новая нога (или сменились её уровни) — заново грузим свечи
+          // и перерисовываем график под текущую ногу. Первый ответ опроса не
+          // считаем сменой ноги: начальная загрузка свечей уже идёт.
+          if (prevSig !== undefined && sig !== prevSig) {
+            void loadCandlesRef.current(timeframeRef.current);
+          }
+        }
+      } catch {
+        // Временный сбой опроса не должен ломать диалог.
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    void poll();
+    const id = window.setInterval(() => { void poll(); }, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [symbol]);
 
   // Показываем только данные текущего таймфрейма (кэш последнего ответа).
   const candles = data?.timeframe === timeframe ? data.candles : [];
@@ -389,12 +551,35 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   const tpNum = parsePositive(tpPct);
   const lossUsd = volumeNum != null && slNum != null ? (volumeNum * slNum) / 100 : null;
   const profitUsd = volumeNum != null && tpNum != null ? (volumeNum * tpNum) / 100 : null;
+  // Предпросмотр уровней по форме (для полей ввода и когда позиции нет).
   const slPrice = lastClose != null && slNum != null
     ? side === "LONG" ? lastClose * (1 - slNum / 100) : lastClose * (1 + slNum / 100)
     : null;
   const tpPrice = lastClose != null && tpNum != null
     ? side === "LONG" ? lastClose * (1 + tpNum / 100) : lastClose * (1 - tpNum / 100)
     : null;
+
+  // Для графика при открытой позиции берём реальные уровни активной ноги из
+  // trades: после reverse они меняются, и пунктирные линии должны сдвигаться
+  // вместе с направлением/входом новой ноги. SL всегда красный, TP зелёный:
+  // у LONG SL ниже/TP выше, у SHORT SL выше (красная верхняя) / TP ниже
+  // (зелёная нижняя).
+  const posMatches = activeTrade != null && positionMatchesTrade(botPosition, activeTrade);
+  const activeSlPrice = activeTrade
+    ? (posMatches ? positivePrice(botPosition?.sl_price) : null) ?? positivePrice(activeTrade.sl_price)
+    : null;
+  const activeTpPrice = activeTrade
+    ? (posMatches
+        ? botPosition?.tp1_hit
+          ? positivePrice(botPosition?.tp2_price) ?? positivePrice(botPosition?.tp1_price)
+          : positivePrice(botPosition?.tp1_price) ?? positivePrice(botPosition?.tp2_price)
+        : null) ?? positivePrice(activeTrade.tp1_price) ?? positivePrice(activeTrade.tp2_price)
+    : null;
+  const chartSlPrice = activeTrade ? activeSlPrice : slPrice;
+  const chartTpPrice = activeTrade ? activeTpPrice : tpPrice;
+  const chartDirection = activeTrade
+    ? (String(activeTrade.direction ?? "").toUpperCase() === "SHORT" ? "SHORT" : "LONG")
+    : side;
 
   const orderBusy = order != null && (order.status === "pending" || order.status === "claimed");
   const formValid = modeEnabled && volumeNum != null && slNum != null && tpNum != null
@@ -540,7 +725,34 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
           Не удалось загрузить свечи: {loadError}
         </div>
       ) : (
-        <CandleChart candles={candles} slPrice={slPrice} tpPrice={tpPrice} fullscreen={chartFullscreen} />
+        <>
+          {activeTrade && (
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-zinc-800 bg-zinc-950/80 px-2.5 py-1.5 text-[11px]">
+              <span className="text-zinc-500">Активная нога на графике:</span>
+              <span className={`font-semibold ${chartDirection === "LONG" ? "text-emerald-300" : "text-red-300"}`}>
+                {chartDirection}
+              </span>
+              {activeTrade.entry_price != null && (
+                <span className="font-mono text-zinc-300">вход ${fmtPrice(positivePrice(activeTrade.entry_price))}</span>
+              )}
+              {activeSlPrice != null && (
+                <span className="font-mono text-red-300">SL ${fmtPrice(activeSlPrice)}</span>
+              )}
+              {activeTpPrice != null && (
+                <span className="font-mono text-emerald-300">TP ${fmtPrice(activeTpPrice)}</span>
+              )}
+              {Number(activeTrade.chain_depth) > 1 && (
+                <span className="text-amber-300">нога #{Number(activeTrade.chain_depth)}</span>
+              )}
+              {loading && (
+                <span className="inline-flex items-center gap-1 text-zinc-500">
+                  <RefreshCw className="h-3 w-3 animate-spin" /> обновление…
+                </span>
+              )}
+            </div>
+          )}
+          <CandleChart candles={candles} slPrice={chartSlPrice} tpPrice={chartTpPrice} fullscreen={chartFullscreen} />
+        </>
       )}
     </div>
   );

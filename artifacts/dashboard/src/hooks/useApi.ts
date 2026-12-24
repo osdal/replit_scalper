@@ -44,6 +44,11 @@ export async function fetchBots() {
   return apiFetch(`${API}/bots`);
 }
 
+/** Один бот по символу (с распарсенной позицией) — для опроса активной ноги. */
+export async function fetchBot(symbol: string) {
+  return apiFetch(`${API}/bots/${encodeURIComponent(symbol.toUpperCase())}`);
+}
+
 // Глобальный режим флота: "semi_auto" (полуавтоматический — обычные входы
 // бота по сигналам), "manual" (ручной — только явные одноразовые заявки из
 // диалога) или "auto" (тренд-оркестратор). Локальный для каждого API
