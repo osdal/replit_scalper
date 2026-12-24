@@ -857,6 +857,12 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   const chartSection = (
     <div className={chartFullscreen ? "flex min-h-0 flex-1 flex-col gap-2" : "contents"}>
       <div className="flex flex-wrap items-center gap-2">
+        <span
+          className="rounded-md border border-zinc-600 bg-zinc-800 px-2.5 py-1.5 font-mono text-sm font-bold tracking-wide text-white"
+          title="Торговая пара"
+        >
+          {symbol}
+        </span>
         <div className="flex overflow-hidden rounded-lg border border-zinc-700">
           {TIMEFRAMES.map((tf) => (
             <button
