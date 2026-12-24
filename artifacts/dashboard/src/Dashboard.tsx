@@ -1256,6 +1256,8 @@ const DEFAULT_CONFIG: BotConfig = {
 
 const TIMEFRAMES = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"];
 const STORAGE_KEY = "backtest_result";
+const MANUAL_SYMBOL_KEY = "manual_trade_symbol_v1";
+const MANUAL_SYMBOL_TTL_MS = 24 * 60 * 60 * 1000;
 
 export default function Dashboard() {
   const [bots, setBots] = useState<Bot[]>([]);
@@ -1339,7 +1341,34 @@ export default function Dashboard() {
   const [fleetModeBusy, setFleetModeBusy] = useState(false);
   // Символ, для которого открыт диалог ручной сделки. null — диалог закрыт.
   // Сам диалог ничего не переоткрывает после TP/SL: это только явное действие.
-  const [manualSymbol, setManualSymbol] = useState<string | null>(null);
+  // Сохраняем открытый символ, чтобы возврат на вкладку после перезагрузки
+  // восстанавливал диалог; явное закрытие очищает сохранённое состояние.
+  const [manualSymbol, setManualSymbol] = useState<string | null>(() => {
+    try {
+      const raw = window.localStorage.getItem(MANUAL_SYMBOL_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { symbol?: unknown; ts?: unknown };
+      if (typeof parsed.symbol !== "string" || !parsed.symbol) return null;
+      if (typeof parsed.ts !== "number" || Date.now() - parsed.ts > MANUAL_SYMBOL_TTL_MS) return null;
+      return parsed.symbol;
+    } catch {
+      return null;
+    }
+  });
+  useEffect(() => {
+    try {
+      if (manualSymbol) {
+        window.localStorage.setItem(
+          MANUAL_SYMBOL_KEY,
+          JSON.stringify({ symbol: manualSymbol, ts: Date.now() }),
+        );
+      } else {
+        window.localStorage.removeItem(MANUAL_SYMBOL_KEY);
+      }
+    } catch {
+      // localStorage может быть недоступен — работаем без восстановления.
+    }
+  }, [manualSymbol]);
   // Inline backtest state
   const [btSymbol, setBtSymbol] = useState("BTCUSDT");
   const [btStartDate, setBtStartDate] = useState("2024-01-01");

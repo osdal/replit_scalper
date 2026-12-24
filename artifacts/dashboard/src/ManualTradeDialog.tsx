@@ -36,6 +36,9 @@ const TIMEFRAMES: MarketTimeframe[] = ["5m", "15m", "1h", "4h", "1d"];
 const DEFAULT_SL_PCT = 0.5;
 const DEFAULT_TP_PCT = 1.0;
 const DEFAULT_VOLUME_USD = 10;
+const MANUAL_UI_KEY = "manual_trade_dialog_ui_v1";
+const MANUAL_IMAGE_KEY = "manual_trade_dialog_image_v1";
+const MANUAL_SCROLL_KEY = "manual_trade_dialog_scroll_v1";
 
 interface OpenTradeRow {
   id: number;
@@ -480,6 +483,153 @@ function parseAiRecommendation(raw: string): { rec: AiRecommendation | null; err
     },
     error: null,
   };
+}
+
+interface SavedManualUi {
+  symbol: string;
+  timeframe: MarketTimeframe;
+  side: ManualOrderSide;
+  orderType: ManualOrderType;
+  limitPrice: string;
+  volume: string;
+  slPct: string;
+  tpPct: string;
+  aiPanelOpen: boolean;
+  aiPrompt: string;
+  aiAnswer: string;
+  aiApplied: string | null;
+  aiRec: AiRecommendation | null;
+}
+
+function storageGet(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function storageSet(key: string, value: string): boolean {
+  try {
+    window.localStorage.setItem(key, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function storageRemove(key: string) {
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // ignore
+  }
+}
+
+function savedNum(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null;
+}
+
+function loadManualUi(symbol: string): SavedManualUi | null {
+  try {
+    const raw = storageGet(MANUAL_UI_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SavedManualUi> | null;
+    if (!parsed || parsed.symbol !== symbol) return null;
+    const timeframe = TIMEFRAMES.includes(parsed.timeframe as MarketTimeframe)
+      ? parsed.timeframe as MarketTimeframe
+      : null;
+    if (!timeframe) return null;
+    const side: ManualOrderSide = parsed.side === "SHORT" ? "SHORT" : "LONG";
+    const orderType: ManualOrderType = parsed.orderType === "limit" ? "limit" : "market";
+    let aiRec: AiRecommendation | null = null;
+    if (parsed.aiRec && typeof parsed.aiRec === "object") {
+      const r = parsed.aiRec as Partial<AiRecommendation>;
+      const direction = r.direction === "LONG" || r.direction === "SHORT" || r.direction === "WAIT"
+        ? r.direction
+        : null;
+      if (direction) {
+        aiRec = {
+          direction,
+          orderType: r.orderType === "limit" || r.orderType === "market" ? r.orderType : null,
+          entry: savedNum(r.entry),
+          limitPrice: savedNum(r.limitPrice),
+          sl: savedNum(r.sl),
+          tp: savedNum(r.tp),
+          confidence: typeof r.confidence === "number" && Number.isFinite(r.confidence) ? r.confidence : null,
+          reason: typeof r.reason === "string" ? r.reason : "",
+          invalidation: typeof r.invalidation === "string" ? r.invalidation : "",
+        };
+      }
+    }
+    return {
+      symbol,
+      timeframe,
+      side,
+      orderType,
+      limitPrice: typeof parsed.limitPrice === "string" ? parsed.limitPrice : "",
+      volume: typeof parsed.volume === "string" ? parsed.volume : String(DEFAULT_VOLUME_USD),
+      slPct: typeof parsed.slPct === "string" ? parsed.slPct : String(DEFAULT_SL_PCT),
+      tpPct: typeof parsed.tpPct === "string" ? parsed.tpPct : String(DEFAULT_TP_PCT),
+      aiPanelOpen: Boolean(parsed.aiPanelOpen),
+      aiPrompt: typeof parsed.aiPrompt === "string" ? parsed.aiPrompt : "",
+      aiAnswer: typeof parsed.aiAnswer === "string" ? parsed.aiAnswer : "",
+      aiApplied: typeof parsed.aiApplied === "string" ? parsed.aiApplied : null,
+      aiRec,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function loadManualImage(symbol: string, timeframe: MarketTimeframe): string | null {
+  try {
+    const raw = storageGet(MANUAL_IMAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { symbol?: unknown; timeframe?: unknown; dataUrl?: unknown };
+    if (parsed.symbol !== symbol || parsed.timeframe !== timeframe) return null;
+    if (typeof parsed.dataUrl !== "string" || !parsed.dataUrl.startsWith("data:image/png;base64,")) return null;
+    return parsed.dataUrl;
+  } catch {
+    return null;
+  }
+}
+
+function saveManualImage(symbol: string, timeframe: MarketTimeframe, dataUrl: string) {
+  storageSet(MANUAL_IMAGE_KEY, JSON.stringify({ symbol, timeframe, dataUrl }));
+}
+
+function loadManualScroll(symbol: string): number | null {
+  try {
+    const raw = storageGet(MANUAL_SCROLL_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { symbol?: unknown; top?: unknown };
+    if (parsed.symbol !== symbol) return null;
+    return typeof parsed.top === "number" && Number.isFinite(parsed.top) && parsed.top >= 0
+      ? parsed.top
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveManualScroll(symbol: string, top: number) {
+  storageSet(MANUAL_SCROLL_KEY, JSON.stringify({ symbol, top: Math.max(0, Math.round(top)) }));
+}
+
+function clearManualUiStorage() {
+  storageRemove(MANUAL_UI_KEY);
+  storageRemove(MANUAL_IMAGE_KEY);
+  storageRemove(MANUAL_SCROLL_KEY);
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ""));
+    reader.onerror = () => reject(new Error("Не удалось сохранить скриншот"));
+    reader.readAsDataURL(blob);
+  });
 }
 
 async function exportChartSvgToPng(
@@ -1037,19 +1187,26 @@ interface Props {
 }
 
 export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpened }: Props) {
-  const [timeframe, setTimeframe] = useState<MarketTimeframe>("5m");
+  const restoredUiRef = useRef<SavedManualUi | null | undefined>(undefined);
+  if (restoredUiRef.current === undefined) restoredUiRef.current = loadManualUi(symbol);
+  const restoredUi = restoredUiRef.current;
+  const dialogScrollRef = useRef<HTMLDivElement | null>(null);
+  const scrollSaveTimerRef = useRef<number | null>(null);
+  const latestScrollTopRef = useRef(0);
+  const scrollRestorePendingRef = useRef<number | null>(loadManualScroll(symbol));
+  const [timeframe, setTimeframe] = useState<MarketTimeframe>(restoredUi?.timeframe ?? "5m");
   const [chartFullscreen, setChartFullscreen] = useState(false);
   const [data, setData] = useState<MarketCandlesResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const reqSeq = useRef(0);
 
-  const [side, setSide] = useState<ManualOrderSide>("LONG");
-  const [orderType, setOrderType] = useState<ManualOrderType>("market");
-  const [limitPrice, setLimitPrice] = useState("");
-  const [volume, setVolume] = useState(String(DEFAULT_VOLUME_USD));
-  const [slPct, setSlPct] = useState(String(DEFAULT_SL_PCT));
-  const [tpPct, setTpPct] = useState(String(DEFAULT_TP_PCT));
+  const [side, setSide] = useState<ManualOrderSide>(restoredUi?.side ?? "LONG");
+  const [orderType, setOrderType] = useState<ManualOrderType>(restoredUi?.orderType ?? "market");
+  const [limitPrice, setLimitPrice] = useState(restoredUi?.limitPrice ?? "");
+  const [volume, setVolume] = useState(restoredUi?.volume ?? String(DEFAULT_VOLUME_USD));
+  const [slPct, setSlPct] = useState(restoredUi?.slPct ?? String(DEFAULT_SL_PCT));
+  const [tpPct, setTpPct] = useState(restoredUi?.tpPct ?? String(DEFAULT_TP_PCT));
   const [submitting, setSubmitting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -1057,22 +1214,102 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   const [activeTrade, setActiveTrade] = useState<OpenTradeRow | null>(null);
   const [botPosition, setBotPosition] = useState<BotPositionRow | null>(null);
   const [livePrice, setLivePrice] = useState<number | null>(null);
-  const [aiPanelOpen, setAiPanelOpen] = useState(false);
+  const [aiPanelOpen, setAiPanelOpen] = useState(restoredUi?.aiPanelOpen ?? false);
   const [aiBusy, setAiBusy] = useState(false);
   const [aiBlob, setAiBlob] = useState<Blob | null>(null);
-  const [aiPrompt, setAiPrompt] = useState("");
-  const [aiAnswer, setAiAnswer] = useState("");
+  const [aiPrompt, setAiPrompt] = useState(restoredUi?.aiPrompt ?? "");
+  const [aiAnswer, setAiAnswer] = useState(restoredUi?.aiAnswer ?? "");
   const [aiError, setAiError] = useState<string | null>(null);
   const [aiParseError, setAiParseError] = useState<string | null>(null);
   const [aiCopied, setAiCopied] = useState<"image" | "prompt" | null>(null);
-  const [aiRec, setAiRec] = useState<AiRecommendation | null>(null);
-  const [aiApplied, setAiApplied] = useState<string | null>(null);
+  const [aiRec, setAiRec] = useState<AiRecommendation | null>(restoredUi?.aiRec ?? null);
+  const [aiApplied, setAiApplied] = useState<string | null>(restoredUi?.aiApplied ?? null);
   const aiChartRef = useRef<SVGSVGElement | null>(null);
   const legSigRef = useRef<string | null | undefined>(undefined);
   const timeframeRef = useRef(timeframe);
   timeframeRef.current = timeframe;
   const onOpenedRef = useRef(onOpened);
   onOpenedRef.current = onOpened;
+
+  // Восстанавливаем сохранённый скриншот AI-панели после перезагрузки вкладки.
+  useEffect(() => {
+    const dataUrl = loadManualImage(symbol, restoredUi?.timeframe ?? "5m");
+    if (!dataUrl) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const resp = await fetch(dataUrl);
+        const blob = await resp.blob();
+        if (!cancelled) setAiBlob(blob);
+      } catch {
+        // Битый/недоступный кэш изображения игнорируем — график можно пересоздать кнопкой.
+      }
+    })();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [symbol]);
+
+  // Сохраняем параметры формы и AI-панели, чтобы возврат из другого приложения
+  // после перезагрузки страницы не терял введённые данные.
+  useEffect(() => {
+    const snapshot: SavedManualUi = {
+      symbol,
+      timeframe,
+      side,
+      orderType,
+      limitPrice,
+      volume,
+      slPct,
+      tpPct,
+      aiPanelOpen,
+      aiPrompt,
+      aiAnswer,
+      aiApplied,
+      aiRec,
+    };
+    storageSet(MANUAL_UI_KEY, JSON.stringify(snapshot));
+  }, [symbol, timeframe, side, orderType, limitPrice, volume, slPct, tpPct, aiPanelOpen, aiPrompt, aiAnswer, aiApplied, aiRec]);
+
+  // Восстанавливаем позицию прокрутки диалога после перезагрузки.
+  useEffect(() => {
+    if (scrollRestorePendingRef.current == null) return;
+    const restore = () => {
+      const top = scrollRestorePendingRef.current;
+      if (top == null) return;
+      if (dialogScrollRef.current) dialogScrollRef.current.scrollTop = top;
+    };
+    const t1 = window.setTimeout(restore, 100);
+    const t2 = window.setTimeout(() => {
+      restore();
+      scrollRestorePendingRef.current = null;
+    }, 600);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!aiBlob || scrollRestorePendingRef.current == null) return;
+    const t = window.setTimeout(() => {
+      const top = scrollRestorePendingRef.current;
+      if (top != null && dialogScrollRef.current) dialogScrollRef.current.scrollTop = top;
+    }, 80);
+    return () => window.clearTimeout(t);
+  }, [aiBlob]);
+
+  useEffect(() => () => {
+    if (scrollSaveTimerRef.current != null) window.clearTimeout(scrollSaveTimerRef.current);
+  }, []);
+
+  const closeDialog = () => {
+    if (scrollSaveTimerRef.current != null) {
+      window.clearTimeout(scrollSaveTimerRef.current);
+      scrollSaveTimerRef.current = null;
+    }
+    clearManualUiStorage();
+    onClose();
+  };
 
   const loadCandles = async (tf: MarketTimeframe) => {
     const seq = ++reqSeq.current;
@@ -1270,6 +1507,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
     setAiBlob(null);
     setAiPrompt("");
     setAiAnswer("");
+    storageRemove(MANUAL_IMAGE_KEY);
     try {
       const svg = aiChartRef.current;
       if (!svg) throw new Error("График ещё не отрисован — дождитесь загрузки свечей.");
@@ -1304,6 +1542,12 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
       });
       setAiPrompt(prompt);
       setAiBlob(blob);
+      try {
+        const dataUrl = await blobToDataUrl(blob);
+        saveManualImage(symbol, timeframe, dataUrl);
+      } catch {
+        // Не критично: при перезагрузке скриншот можно подготовить заново.
+      }
     } catch (e) {
       setAiError(friendlyError(e));
     } finally {
@@ -1722,8 +1966,18 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   );
   return (
     <div
+      ref={dialogScrollRef}
       className="fixed inset-0 z-[60] flex items-start justify-center overflow-y-auto bg-black/75 p-3 sm:items-center sm:p-6"
-      onClick={onClose}
+      onClick={closeDialog}
+      onScroll={(e) => {
+        if (scrollRestorePendingRef.current != null) return;
+        latestScrollTopRef.current = e.currentTarget.scrollTop;
+        if (scrollSaveTimerRef.current != null) return;
+        scrollSaveTimerRef.current = window.setTimeout(() => {
+          scrollSaveTimerRef.current = null;
+          saveManualScroll(symbol, latestScrollTopRef.current);
+        }, 200);
+      }}
     >
       <div
         className="my-auto w-full max-w-5xl rounded-xl border border-zinc-700 bg-zinc-900 text-white shadow-2xl"
@@ -1741,7 +1995,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={closeDialog}
             className="rounded p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-white"
             title="Закрыть"
           >
