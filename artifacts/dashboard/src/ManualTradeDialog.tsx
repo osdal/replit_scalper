@@ -1209,16 +1209,49 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
 
   const shareAiImage = async () => {
     if (!aiBlob) return;
-    const file = new File([aiBlob], `${symbol}_${timeframe}_ai.png`, { type: "image/png" });
-    try {
-      if (navigator.canShare?.({ files: [file] })) {
-        await navigator.share({ files: [file], title: `${symbol} ${timeframe}`, text: "График для AI-разбора" });
-        setAiError(null);
-      } else {
-        setAiError("Системное «Поделиться» недоступно — скачайте PNG.");
+    const imageFile = new File([aiBlob], `${symbol}_${timeframe}_ai.png`, { type: "image/png" });
+    const promptFile = new File(
+      [aiPrompt || ""],
+      `${symbol}_${timeframe}_prompt.txt`,
+      { type: "text/plain" },
+    );
+    const title = `${symbol} ${timeframe} — график и промпт`;
+    const shareFiles = async (files: File[], includeText: boolean): Promise<void> => {
+      if (typeof navigator.share !== "function") throw new Error("share_unsupported");
+      const data: ShareData = {
+        files,
+        title,
+        ...(includeText && aiPrompt ? { text: aiPrompt } : {}),
+      };
+      if (typeof navigator.canShare === "function" && !navigator.canShare(data)) {
+        throw new Error("share_unsupported");
       }
+      await navigator.share(data);
+    };
+    const attempts: Array<() => Promise<void>> = aiPrompt
+      ? [
+          // Основной вариант: PNG + промпт текстом — так его сразу можно отправить в чат Claude.
+          () => shareFiles([imageFile], true),
+          // Если приложение умеет принимать только файлы — PNG + TXT с промптом.
+          () => shareFiles([imageFile, promptFile], true),
+          () => shareFiles([imageFile, promptFile], false),
+        ]
+      : [() => shareFiles([imageFile], false)];
+    try {
+      for (const attempt of attempts) {
+        try {
+          await attempt();
+          setAiError(null);
+          return;
+        } catch (e) {
+          if ((e as Error)?.name === "AbortError") return;
+          // «share_unsupported» или отказ конкретного формата — пробуем следующий вариант.
+        }
+      }
+      setAiError("Не удалось открыть «Поделиться» — скачайте PNG и скопируйте промпт.");
     } catch (e) {
-      if ((e as Error)?.name !== "AbortError") setAiError("Не удалось открыть «Поделиться».");
+      if ((e as Error)?.name === "AbortError") return;
+      setAiError("Не удалось открыть «Поделиться» — скачайте PNG и скопируйте промпт.");
     }
   };
 
@@ -1587,8 +1620,9 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                 </button>
               </div>
               <p className="mt-1 text-[11px] text-zinc-400">
-                Бесплатно, без API: дашборд сам готовит чистый скриншот графика и промпт. Отправьте их в приложение Claude,
-                затем вставьте ответ сюда — направление и % SL/TP подставятся в форму. Ордер вы всё равно отправляете вручную.
+                Бесплатно, без API: дашборд сам готовит чистый скриншот графика и промпт. Нажмите «Поделиться PNG + промпт»,
+                чтобы отправить их в приложение Claude одним действием, затем вставьте ответ сюда — направление и % SL/TP
+                подставятся в форму. Ордер вы всё равно отправляете вручную.
               </p>
 
               {aiBusy && (
@@ -1640,7 +1674,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                             onClick={() => void shareAiImage()}
                             className="border-zinc-700 text-zinc-300 hover:bg-zinc-800"
                           >
-                            <Share2 className="mr-1.5 h-3.5 w-3.5" /> Поделиться
+                            <Share2 className="mr-1.5 h-3.5 w-3.5" /> Поделиться PNG + промпт
                           </Button>
                         )}
                       </div>
