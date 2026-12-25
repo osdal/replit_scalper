@@ -1370,6 +1370,9 @@ export default function Dashboard() {
     }
   }, [manualSymbol]);
 
+  // Заказ, переданный в диалог (например, по клику в блоке «Ручные ордера»).
+  const [manualDialogPrefill, setManualDialogPrefill] = useState<ManualOrder | null>(null);
+
   // Список ручных ордеров (включая лимитные) с удалением вручную.
   const [manualOrders, setManualOrders] = useState<ManualOrder[]>([]);
   useEffect(() => {
@@ -2465,7 +2468,7 @@ export default function Dashboard() {
               {manualOrders.map((o) => (
                 <tr
                   key={o.id}
-                  onClick={() => setManualSymbol(o.symbol)}
+                  onClick={() => { setManualSymbol(o.symbol); setManualDialogPrefill(o); }}
                   className="cursor-pointer border-b border-zinc-800/50"
                   title="Открыть диалог ручного входа для символа"
                 >
@@ -3835,8 +3838,9 @@ export default function Dashboard() {
         <ManualTradeDialog
           symbol={manualSymbol}
           modeEnabled={fleetMode?.mode === "manual"}
-          onClose={() => setManualSymbol(null)}
+          onClose={() => { setManualSymbol(null); setManualDialogPrefill(null); }}
           onOpened={() => { void load(); }}
+          initialOrder={manualDialogPrefill}
         />
       )}
     </div>

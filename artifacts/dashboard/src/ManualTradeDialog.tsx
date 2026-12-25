@@ -1184,29 +1184,52 @@ interface Props {
   modeEnabled: boolean;
   onClose: () => void;
   onOpened?: () => void;
+  initialOrder?: ManualOrder | null;
 }
 
-export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpened }: Props) {
+export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpened, initialOrder }: Props) {
   const restoredUiRef = useRef<SavedManualUi | null | undefined>(undefined);
   if (restoredUiRef.current === undefined) restoredUiRef.current = loadManualUi(symbol);
   const restoredUi = restoredUiRef.current;
+  // Если передан заказ (например, по клику в блоке «Ручные ордера»),
+  // его параметры формируют начальное состояние формы.
+  const ui: SavedManualUi | null = (() => {
+    if (!initialOrder) return restoredUi;
+    return {
+      symbol,
+      timeframe: restoredUi?.timeframe ?? "5m",
+      side: initialOrder.side,
+      orderType: initialOrder.order_type === "limit" ? "limit" : "market",
+      limitPrice: initialOrder.order_type === "limit" && initialOrder.limit_price != null
+        ? String(initialOrder.limit_price)
+        : "",
+      volume: restoredUi?.volume ?? String(DEFAULT_VOLUME_USD),
+      slPct: restoredUi?.slPct ?? (initialOrder.sl_pct != null ? String(Number(initialOrder.sl_pct.toFixed(4))) : String(DEFAULT_SL_PCT)),
+      tpPct: restoredUi?.tpPct ?? (initialOrder.tp_pct != null ? String(Number(initialOrder.tp_pct.toFixed(4))) : String(DEFAULT_TP_PCT)),
+      aiPanelOpen: restoredUi?.aiPanelOpen ?? false,
+      aiPrompt: restoredUi?.aiPrompt ?? "",
+      aiAnswer: restoredUi?.aiAnswer ?? "",
+      aiApplied: restoredUi?.aiApplied ?? null,
+      aiRec: restoredUi?.aiRec ?? null,
+    };
+  })();
   const dialogScrollRef = useRef<HTMLDivElement | null>(null);
   const scrollSaveTimerRef = useRef<number | null>(null);
   const latestScrollTopRef = useRef(0);
   const scrollRestorePendingRef = useRef<number | null>(loadManualScroll(symbol));
-  const [timeframe, setTimeframe] = useState<MarketTimeframe>(restoredUi?.timeframe ?? "5m");
+  const [timeframe, setTimeframe] = useState<MarketTimeframe>(ui?.timeframe ?? "5m");
   const [chartFullscreen, setChartFullscreen] = useState(false);
   const [data, setData] = useState<MarketCandlesResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const reqSeq = useRef(0);
 
-  const [side, setSide] = useState<ManualOrderSide>(restoredUi?.side ?? "LONG");
-  const [orderType, setOrderType] = useState<ManualOrderType>(restoredUi?.orderType ?? "market");
-  const [limitPrice, setLimitPrice] = useState(restoredUi?.limitPrice ?? "");
-  const [volume, setVolume] = useState(restoredUi?.volume ?? String(DEFAULT_VOLUME_USD));
-  const [slPct, setSlPct] = useState(restoredUi?.slPct ?? String(DEFAULT_SL_PCT));
-  const [tpPct, setTpPct] = useState(restoredUi?.tpPct ?? String(DEFAULT_TP_PCT));
+  const [side, setSide] = useState<ManualOrderSide>(ui?.side ?? "LONG");
+  const [orderType, setOrderType] = useState<ManualOrderType>(ui?.orderType ?? "market");
+  const [limitPrice, setLimitPrice] = useState(ui?.limitPrice ?? "");
+  const [volume, setVolume] = useState(ui?.volume ?? String(DEFAULT_VOLUME_USD));
+  const [slPct, setSlPct] = useState(ui?.slPct ?? String(DEFAULT_SL_PCT));
+  const [tpPct, setTpPct] = useState(ui?.tpPct ?? String(DEFAULT_TP_PCT));
   const [submitting, setSubmitting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -1214,16 +1237,16 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   const [activeTrade, setActiveTrade] = useState<OpenTradeRow | null>(null);
   const [botPosition, setBotPosition] = useState<BotPositionRow | null>(null);
   const [livePrice, setLivePrice] = useState<number | null>(null);
-  const [aiPanelOpen, setAiPanelOpen] = useState(restoredUi?.aiPanelOpen ?? false);
+  const [aiPanelOpen, setAiPanelOpen] = useState(ui?.aiPanelOpen ?? false);
   const [aiBusy, setAiBusy] = useState(false);
   const [aiBlob, setAiBlob] = useState<Blob | null>(null);
-  const [aiPrompt, setAiPrompt] = useState(restoredUi?.aiPrompt ?? "");
-  const [aiAnswer, setAiAnswer] = useState(restoredUi?.aiAnswer ?? "");
+  const [aiPrompt, setAiPrompt] = useState(ui?.aiPrompt ?? "");
+  const [aiAnswer, setAiAnswer] = useState(ui?.aiAnswer ?? "");
   const [aiError, setAiError] = useState<string | null>(null);
   const [aiParseError, setAiParseError] = useState<string | null>(null);
   const [aiCopied, setAiCopied] = useState<"image" | "prompt" | null>(null);
-  const [aiRec, setAiRec] = useState<AiRecommendation | null>(restoredUi?.aiRec ?? null);
-  const [aiApplied, setAiApplied] = useState<string | null>(restoredUi?.aiApplied ?? null);
+  const [aiRec, setAiRec] = useState<AiRecommendation | null>(ui?.aiRec ?? null);
+  const [aiApplied, setAiApplied] = useState<string | null>(ui?.aiApplied ?? null);
   const aiChartRef = useRef<SVGSVGElement | null>(null);
   const legSigRef = useRef<string | null | undefined>(undefined);
   const timeframeRef = useRef(timeframe);
@@ -1233,7 +1256,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
 
   // Восстанавливаем сохранённый скриншот AI-панели после перезагрузки вкладки.
   useEffect(() => {
-    const dataUrl = loadManualImage(symbol, restoredUi?.timeframe ?? "5m");
+    const dataUrl = loadManualImage(symbol, ui?.timeframe ?? "5m");
     if (!dataUrl) return;
     let cancelled = false;
     void (async () => {
