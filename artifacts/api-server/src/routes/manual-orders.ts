@@ -15,6 +15,7 @@ import {
 } from "../lib/manualOrders";
 import { startBotProcess } from "./bots";
 import { logger } from "../lib/logger";
+import { analyzeManualOrderImage, ManualAiError } from "../lib/manualAi";
 
 const router = Router();
 
@@ -268,6 +269,49 @@ router.get("/:id", async (req, res) => {
     return res.json({ ok: true, order: serializeOrder(row) });
   } catch (e: any) {
     return res.status(500).json({ ok: false, error: e?.message || "failed" });
+  }
+});
+
+/**
+ * POST /api/manual-orders/ai-analyze
+ * { prompt, image_data_url, provider?, api_key?, model? }
+ *
+ * Опциональный автоматический AI-разбор графика через бесплатный
+ * vision-провайдер (Gemini / OpenRouter / Groq). Это параллельный путь к
+ * ручному сценарию Claude web: эндпоинт только возвращает текст ответа
+ * модели, не создаёт заявку и не меняет ручной поток.
+ */
+router.post("/ai-analyze", async (req, res) => {
+  try {
+    const b = req.body || {};
+    const prompt = String(b.prompt ?? "").trim();
+    const imageDataUrl = String(b.image_data_url ?? b.imageDataUrl ?? "").trim();
+    const provider = String(b.provider ?? "").trim();
+    const apiKey = String(b.api_key ?? b.apiKey ?? "").trim();
+    const model = String(b.model ?? "").trim();
+    if (!prompt) {
+      return res.status(400).json({ ok: false, error: "prompt обязателен." });
+    }
+    if (!imageDataUrl) {
+      return res.status(400).json({ ok: false, error: "image_data_url обязателен." });
+    }
+    const result = await analyzeManualOrderImage({
+      prompt,
+      imageDataUrl,
+      provider: provider || undefined,
+      apiKey: apiKey || undefined,
+      model: model || undefined,
+    });
+    return res.json({ ok: true, ...result });
+  } catch (e: any) {
+    const status = e instanceof ManualAiError ? e.status : 500;
+    if (!(e instanceof ManualAiError)) {
+      logger.warn({ err: e?.message || String(e) }, "[manual-ai] analyze failed");
+    }
+    return res.status(status).json({
+      ok: false,
+      error: e?.message || "AI-анализ не удался",
+    });
   }
 });
 

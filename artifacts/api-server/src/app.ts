@@ -43,7 +43,9 @@ app.use(
     allowedHeaders: ["Content-Type", "x-notify-token", "x-admin-token", "x-session-token"],
   }),
 );
-app.use(express.json());
+// AI-разбор графика передаёт скриншот как base64 data URL (обычно 100–500 КБ,
+// но допускаем запас), поэтому стандартного лимита express.json в 100 КБ мало.
+app.use(express.json({ limit: "12mb" }));
 app.use(express.urlencoded({ extended: true }));
 
 app.use("/api", router);

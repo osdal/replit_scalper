@@ -17,6 +17,7 @@ import {
 import { Button } from "./components/ui/button";
 import { Badge } from "./components/ui/badge";
 import {
+  analyzeManualOrderAi,
   cancelManualOrder,
   createManualOrder,
   fetchBot,
@@ -24,6 +25,7 @@ import {
   fetchMarketCandles,
   fetchTickerPrice,
   fetchTrades,
+  type ManualAiProvider,
   type ManualInvalidationCondition,
   type ManualOrder,
   type ManualOrderSide,
@@ -51,6 +53,50 @@ const DEFAULT_VOLUME_USD = 10;
 const MANUAL_UI_KEY = "manual_trade_dialog_ui_v1";
 const MANUAL_IMAGE_KEY = "manual_trade_dialog_image_v1";
 const MANUAL_SCROLL_KEY = "manual_trade_dialog_scroll_v1";
+const MANUAL_AI_API_KEY = "manual_trade_ai_api_v1";
+
+// Настройки автоматического бесплатного API-разбора (параллельно ручному
+// Claude web). Модель можно изменить; ключ хранится только в localStorage
+// браузера и не попадает в репозиторий/логи.
+const AI_API_PROVIDER_INFO: Record<ManualAiProvider, { label: string; defaultModel: string }> = {
+  gemini: { label: "Gemini (Google AI Studio)", defaultModel: "gemini-2.5-flash" },
+  openrouter: { label: "OpenRouter (free vision)", defaultModel: "google/gemma-3-27b-it:free" },
+  groq: { label: "Groq (vision)", defaultModel: "meta-llama/llama-4-scout-17b-16e-instruct" },
+};
+
+interface ManualAiApiSettings {
+  provider: ManualAiProvider;
+  model: string;
+  apiKey: string;
+}
+
+function loadManualAiApiSettings(): ManualAiApiSettings {
+  const fallback: ManualAiApiSettings = {
+    provider: "gemini",
+    model: AI_API_PROVIDER_INFO.gemini.defaultModel,
+    apiKey: "",
+  };
+  try {
+    const raw = storageGet(MANUAL_AI_API_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<ManualAiApiSettings> | null;
+    if (!parsed || typeof parsed !== "object") return fallback;
+    const provider = parsed.provider === "gemini"
+      || parsed.provider === "openrouter"
+      || parsed.provider === "groq"
+      ? parsed.provider
+      : fallback.provider;
+    return {
+      provider,
+      model: typeof parsed.model === "string" && parsed.model.trim()
+        ? parsed.model
+        : AI_API_PROVIDER_INFO[provider].defaultModel,
+      apiKey: typeof parsed.apiKey === "string" ? parsed.apiKey : "",
+    };
+  } catch {
+    return fallback;
+  }
+}
 
 interface OpenTradeRow {
   id: number;
@@ -1404,12 +1450,22 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   const [aiCopied, setAiCopied] = useState<"image" | "prompt" | null>(null);
   const [aiRec, setAiRec] = useState<AiRecommendation | null>(ui?.aiRec ?? null);
   const [aiApplied, setAiApplied] = useState<string | null>(ui?.aiApplied ?? null);
+  const [aiApi, setAiApi] = useState<ManualAiApiSettings>(() => loadManualAiApiSettings());
+  const [aiApiBusy, setAiApiBusy] = useState(false);
+  const [aiApiError, setAiApiError] = useState<string | null>(null);
+  const [aiApiMeta, setAiApiMeta] = useState<string | null>(null);
   const aiChartRef = useRef<SVGSVGElement | null>(null);
   const legSigRef = useRef<string | null | undefined>(undefined);
   const timeframeRef = useRef(timeframe);
   timeframeRef.current = timeframe;
   const onOpenedRef = useRef(onOpened);
   onOpenedRef.current = onOpened;
+
+  // Сохраняем настройки бесплатного API-разбора отдельно от формы, чтобы они
+  // не раздували снимок диалога и не смешивались с данными заявки.
+  useEffect(() => {
+    storageSet(MANUAL_AI_API_KEY, JSON.stringify(aiApi));
+  }, [aiApi]);
 
   // Восстанавливаем сохранённый скриншот AI-панели после перезагрузки вкладки.
   useEffect(() => {
@@ -1721,7 +1777,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   }, [aiImageUrl]);
   const canShareAi = canShareAiBlob(aiBlob);
 
-  const prepareAiAnalysis = async () => {
+  const prepareAiAnalysis = async (): Promise<{ blob: Blob; prompt: string } | null> => {
     setAiPanelOpen(true);
     setAiBusy(true);
     setAiError(null);
@@ -1732,6 +1788,8 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
     setAiBlob(null);
     setAiPrompt("");
     setAiAnswer("");
+    setAiApiError(null);
+    setAiApiMeta(null);
     storageRemove(MANUAL_IMAGE_KEY);
     try {
       const svg = aiChartRef.current;
@@ -1773,8 +1831,10 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
       } catch {
         // Не критично: при перезагрузке скриншот можно подготовить заново.
       }
+      return { blob, prompt };
     } catch (e) {
       setAiError(friendlyError(e));
+      return null;
     } finally {
       setAiBusy(false);
     }
@@ -1866,10 +1926,10 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
     }
   };
 
-  const applyAiAnswer = () => {
+  const applyAiRawAnswer = (rawAnswer: string, sourceLabel = "Claude") => {
     setAiParseError(null);
     setAiApplied(null);
-    const { rec, error } = parseAiRecommendation(aiAnswer);
+    const { rec, error } = parseAiRecommendation(rawAnswer);
     if (error || !rec) {
       setAiRec(null);
       setAiParseError(error ?? "Не удалось разобрать ответ.");
@@ -1877,7 +1937,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
     }
     setAiRec(rec);
     if (rec.direction === "WAIT") {
-      setAiApplied("Claude советует воздержаться (WAIT) — форма не изменена.");
+      setAiApplied(`${sourceLabel} советует воздержаться (WAIT) — форма не изменена.`);
       return;
     }
     if (rec.sl == null || rec.tp == null) {
@@ -1947,7 +2007,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
       ? `лимит $${fmtPrice(nextLimitPrice)}`
       : "рынок";
     const ttlText = nextLimitTtlSec != null
-      ? `, отмена лимита через ${formatDurationSec(nextLimitTtlSec)} (по Claude)`
+      ? `, отмена лимита через ${formatDurationSec(nextLimitTtlSec)} (по ${sourceLabel})`
       : "";
     const invText = nextOrderType === "limit" && rec.invalidationConditions.length > 0
       ? `, доп. отмена: ${formatManualInvalidationConditions(rec.invalidationConditions)}`
@@ -1955,6 +2015,51 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
     setAiApplied(`Подставлено: ${rec.direction}, ${orderTypeText}${ttlText}${invText}, SL ${nextSlPct.toFixed(2)}% ($${fmtPrice(rec.sl)}), TP ${nextTpPct.toFixed(2)}% ($${fmtPrice(rec.tp)}) от $${fmtPrice(formBasis)}. Проверьте вручную и отправьте ордер.`);
     if (!orderBusy) setOrder(null);
     setSubmitError(null);
+  };
+
+  const applyAiAnswer = () => {
+    applyAiRawAnswer(aiAnswer, "Claude");
+  };
+
+  const runAiApiAnalysis = async () => {
+    setAiApiError(null);
+    setAiApiMeta(null);
+    setAiParseError(null);
+    setAiApplied(null);
+    setAiApiBusy(true);
+    try {
+      // Если скриншот и промпт ещё не подготовлены (или пользователь хочет
+      // разобрать новый график), готовим их тем же кодом, что и ручной путь.
+      let blob = aiBlob;
+      let prompt = aiPrompt;
+      if (!blob || !prompt.trim()) {
+        const prepared = await prepareAiAnalysis();
+        if (!prepared) return;
+        blob = prepared.blob;
+        prompt = prepared.prompt;
+      }
+      const imageDataUrl = await blobToDataUrl(blob);
+      const provider = aiApi.provider;
+      const r = await analyzeManualOrderAi({
+        prompt,
+        image_data_url: imageDataUrl,
+        provider,
+        ...(aiApi.apiKey.trim() ? { api_key: aiApi.apiKey.trim() } : {}),
+        ...(aiApi.model.trim() ? { model: aiApi.model.trim() } : {}),
+      });
+      const text = String(r.text ?? "").trim();
+      if (!text) throw new Error("Провайдер вернул пустой ответ.");
+      const providerLabel = AI_API_PROVIDER_INFO[provider]?.label ?? provider;
+      setAiAnswer(text);
+      setAiApiMeta(`${providerLabel} · ${r.model || aiApi.model}`);
+      // Автоматически разбираем ответ и подставляем параметры в форму.
+      // Ордер при этом НЕ отправляется — пользователь проверяет и отправляет сам.
+      applyAiRawAnswer(text, providerLabel);
+    } catch (e) {
+      setAiApiError(friendlyError(e));
+    } finally {
+      setAiApiBusy(false);
+    }
   };
   const formValid = modeEnabled && volumeNum != null && slNum != null && tpNum != null
     && limitValid
@@ -2272,7 +2377,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
             <div className="rounded-xl border border-violet-700/60 bg-violet-950/20 p-3 sm:p-4">
               <div className="flex flex-wrap items-center gap-2">
                 <Sparkles className="h-4 w-4 text-violet-300" />
-                <div className="text-sm font-semibold text-violet-100">AI-разбор в Claude (полуавтомат)</div>
+                <div className="text-sm font-semibold text-violet-100">AI-разбор: Claude вручную или бесплатный API</div>
                 <button
                   type="button"
                   onClick={() => setAiPanelOpen(false)}
@@ -2283,9 +2388,10 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                 </button>
               </div>
               <p className="mt-1 text-[11px] text-zinc-400">
-                Бесплатно, без API: дашборд сам готовит чистый скриншот графика и промпт. Нажмите «Поделиться PNG + промпт»,
-                чтобы отправить их в приложение Claude одним действием, затем вставьте ответ сюда — направление, тип ордера
-                (рынок/лимит), цену лимита и % SL/TP дашборд подставит в форму. Объём вы задаёте сами; ордер отправляете вручную.
+                Ручной путь (как раньше): нажмите «AI-разбор», затем «Поделиться PNG + промпт» и отправьте их в приложение Claude.
+                Вставьте ответ сюда — направление, тип ордера (рынок/лимит), цену лимита, TTL и % SL/TP дашборд подставит в форму.
+                Дополнительно ниже можно включить автоматический бесплатный API-разбор: тот же скриншот и промпт уйдут
+                Gemini / OpenRouter / Groq, ответ сам подставится в форму. Ордер в обоих случаях вы проверяете и отправляете вручную.
               </p>
 
               {aiBusy && (
@@ -2299,6 +2405,87 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                   {aiError}
                 </div>
               )}
+
+              <div className="mt-3 rounded-lg border border-zinc-800 bg-zinc-950/50 p-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="text-xs font-semibold text-zinc-200">Автоматический API-разбор (бесплатно, опционально)</div>
+                  <span className="rounded-full border border-violet-500/40 bg-violet-500/10 px-2 py-0.5 text-[10px] text-violet-200">
+                    без автоотправки ордера
+                  </span>
+                </div>
+                <p className="mt-1 text-[10px] leading-relaxed text-zinc-500">
+                  Ключ хранится только в localStorage этого браузера и не коммитится. Если поле ключа пустое, сервер возьмёт
+                  GEMINI_API_KEY / OPENROUTER_API_KEY / GROQ_API_KEY из .env (если он там задан). Кнопка ниже сама подготовит
+                  скриншот и промпт, если они ещё не готовы.
+                </p>
+                <div className="mt-2 grid gap-2 sm:grid-cols-3">
+                  <label className="block text-[11px] text-zinc-400">
+                    Провайдер
+                    <select
+                      value={aiApi.provider}
+                      onChange={(e) => {
+                        const provider = e.target.value as ManualAiProvider;
+                        setAiApi((prev) => {
+                          const prevDefault = AI_API_PROVIDER_INFO[prev.provider].defaultModel;
+                          const nextDefault = AI_API_PROVIDER_INFO[provider].defaultModel;
+                          const model = !prev.model.trim() || prev.model.trim() === prevDefault
+                            ? nextDefault
+                            : prev.model;
+                          return { ...prev, provider, model };
+                        });
+                        setAiApiError(null);
+                      }}
+                      className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-100 focus:border-violet-500 focus:outline-none"
+                    >
+                      {(Object.keys(AI_API_PROVIDER_INFO) as ManualAiProvider[]).map((p) => (
+                        <option key={p} value={p}>{AI_API_PROVIDER_INFO[p].label}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="block text-[11px] text-zinc-400">
+                    Модель
+                    <input
+                      type="text"
+                      value={aiApi.model}
+                      onChange={(e) => setAiApi((prev) => ({ ...prev, model: e.target.value }))}
+                      placeholder={AI_API_PROVIDER_INFO[aiApi.provider].defaultModel}
+                      className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1.5 font-mono text-xs text-zinc-100 focus:border-violet-500 focus:outline-none"
+                    />
+                  </label>
+                  <label className="block text-[11px] text-zinc-400">
+                    API-ключ (необязательно)
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      value={aiApi.apiKey}
+                      onChange={(e) => setAiApi((prev) => ({ ...prev, apiKey: e.target.value }))}
+                      placeholder="пусто — ключ из .env на сервере"
+                      className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1.5 font-mono text-xs text-zinc-100 focus:border-violet-500 focus:outline-none"
+                    />
+                  </label>
+                </div>
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    onClick={() => void runAiApiAnalysis()}
+                    disabled={aiApiBusy || aiBusy || loading || candles.length === 0}
+                    className="bg-violet-600 text-white hover:bg-violet-500"
+                  >
+                    {aiApiBusy
+                      ? <RefreshCw className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                      : <Sparkles className="mr-1.5 h-3.5 w-3.5" />}
+                    {aiApiBusy ? "Запрос к AI…" : "AI-анализ через API"}
+                  </Button>
+                  {aiApiMeta && (
+                    <span className="text-[11px] text-violet-300">Ответ: {aiApiMeta}</span>
+                  )}
+                </div>
+                {aiApiError && (
+                  <div className="mt-2 rounded-md border border-red-800/70 bg-red-950/30 px-3 py-2 text-xs text-red-300">
+                    {aiApiError}
+                  </div>
+                )}
+              </div>
 
               {aiBlob && (
                 <>

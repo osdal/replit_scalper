@@ -226,6 +226,40 @@ export async function fetchManualOrders(
   return apiFetch(`${API}/manual-orders?${qs.toString()}`);
 }
 
+export type ManualAiProvider = "gemini" | "openrouter" | "groq";
+
+export interface AnalyzeManualOrderAiPayload {
+  prompt: string;
+  image_data_url: string;
+  provider?: ManualAiProvider;
+  /** Ключ провайдера; пусто — сервер возьмёт ключ из env. */
+  api_key?: string;
+  model?: string;
+}
+
+export interface AnalyzeManualOrderAiResponse {
+  ok: boolean;
+  provider: ManualAiProvider;
+  model: string;
+  text: string;
+}
+
+/**
+ * Автоматический AI-разбор графика через бесплатного vision-провайдера
+ * (Gemini / OpenRouter / Groq). Возвращает текст ответа модели; заявку
+ * не создаёт — форму заполняет и отправляет пользователь.
+ */
+export async function analyzeManualOrderAi(
+  payload: AnalyzeManualOrderAiPayload,
+): Promise<AnalyzeManualOrderAiResponse> {
+  return apiFetch(`${API}/manual-orders/ai-analyze`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    timeoutMs: 90000,
+  });
+}
+
 /**
  * Рекомендательные рыночные индикаторы (ATR14%, EMA20) по klines Binance.
  * Считаются на API-сервере и кэшируются; торговую логику не меняют.
