@@ -3836,6 +3836,7 @@ export default function Dashboard() {
 
       {manualSymbol && (
         <ManualTradeDialog
+          key={manualDialogPrefill != null ? `order-${manualDialogPrefill.id}` : manualSymbol}
           symbol={manualSymbol}
           modeEnabled={fleetMode?.mode === "manual"}
           onClose={() => { setManualSymbol(null); setManualDialogPrefill(null); }}

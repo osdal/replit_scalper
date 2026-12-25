@@ -31,6 +31,7 @@ import {
   type MarketCandlesResponse,
   type MarketTimeframe,
 } from "./hooks/useApi";
+import { fmtKyivShort } from "./lib/kyivTime";
 
 const TIMEFRAMES: MarketTimeframe[] = ["5m", "15m", "1h", "4h", "1d"];
 const DEFAULT_SL_PCT = 0.5;
@@ -723,12 +724,41 @@ function canShareAiBlob(blob: Blob | null): boolean {
   }
 }
 
+// Оценка, сколько свечей (и минут) нужно, чтобы текущая цена дошла до цели
+// (границы отмены лимитного ордера) при линейной интерполяции между
+// последними двумя свечами.
+function estimateCancelCountdown(
+  candles: MarketCandle[],
+  target: number,
+  side: ManualOrderSide,
+): { bars: number; minutes: number; already: boolean } | null {
+  if (candles.length < 2) return null;
+  const last = candles[candles.length - 1];
+  const prev = candles[candles.length - 2];
+  if (!last || !prev) return null;
+  const already = side === "LONG" ? last.close <= target : last.close >= target;
+  if (already) return { bars: 0, minutes: 0, already: true };
+  const slope = last.close - prev.close;
+  if (side === "LONG" ? slope >= 0 : slope <= 0) return null;
+  const bars = Math.max(1, Math.ceil(Math.abs(target - last.close) / Math.abs(slope)));
+  const barMs = Math.max(1, last.time - prev.time);
+  return { bars, minutes: Math.ceil((bars * barMs) / 60000), already: false };
+}
+
+function formatCountdownMinutes(min: number): string {
+  if (min < 60) return `${min} мин`;
+  const h = Math.floor(min / 60);
+  const m = min % 60;
+  return m > 0 ? `${h} ч ${m} мин` : `${h} ч`;
+}
+
 function CandleChart({
   candles,
   slPrice,
   tpPrice,
   currentPrice,
   limitPrice,
+  cancelPrice,
   fullscreen,
   svgOutRef,
 }: {
@@ -737,6 +767,7 @@ function CandleChart({
   tpPrice?: number | null;
   currentPrice?: number | null;
   limitPrice?: number | null;
+  cancelPrice?: number | null;
   fullscreen?: boolean;
   svgOutRef?: { current: SVGSVGElement | null };
 }) {
@@ -766,6 +797,10 @@ function CandleChart({
       lo = Math.min(lo, tpPrice);
       hi = Math.max(hi, tpPrice);
     }
+    if (cancelPrice != null && Number.isFinite(cancelPrice)) {
+      lo = Math.min(lo, cancelPrice);
+      hi = Math.max(hi, cancelPrice);
+    }
     if (currentPrice != null && Number.isFinite(currentPrice)) {
       lo = Math.min(lo, currentPrice);
       hi = Math.max(hi, currentPrice);
@@ -791,7 +826,7 @@ function CandleChart({
     const volMax = maxVol > 0 ? maxVol : 1;
     const vy = (vol: number) => VOL_BOTTOM - (vol / volMax) * (VOL_BOTTOM - VOL_TOP);
     return { plotL, plotR, plotW, yMin, yMax, step, x, y, vy };
-  }, [visible, slPrice, tpPrice, currentPrice, limitPrice]);
+  }, [visible, slPrice, tpPrice, currentPrice, limitPrice, cancelPrice]);
 
   const clearHover = () => {
     setHoverIdx(null);
@@ -910,6 +945,9 @@ function CandleChart({
         <span className="inline-flex items-center gap-1"><span className="inline-block h-0.5 w-4 bg-fuchsia-400" />EMA50</span>
         <span className="inline-flex items-center gap-1"><span className="inline-block h-0.5 w-4 bg-amber-400" />BB(20,2)</span>
         <span className="inline-flex items-center gap-1"><span className="inline-block h-0.5 w-4 bg-zinc-400" />BB middle</span>
+        {cancelPrice != null && (
+          <span className="inline-flex items-center gap-1"><span className="inline-block h-0.5 w-4 bg-orange-400" />Отмена (цена отмены)</span>
+        )}
         <span className="ml-auto font-mono text-zinc-300">
           {active ? (
             <>
@@ -989,6 +1027,17 @@ function CandleChart({
               stroke="#34d399"
               strokeWidth={1}
               strokeDasharray="4 4"
+            />
+          )}
+          {cancelPrice != null && cancelPrice >= geom.yMin && cancelPrice <= geom.yMax && (
+            <line
+              x1={geom.plotL}
+              x2={geom.plotR}
+              y1={geom.y(cancelPrice)}
+              y2={geom.y(cancelPrice)}
+              stroke="#fb923c"
+              strokeWidth={1.5}
+              strokeDasharray="2 3"
             />
           )}
           <line x1={PAD_L} x2={VIEW_W - PAD_R} y1={VOL_TOP} y2={VOL_TOP} stroke="#27272a" />
@@ -1203,9 +1252,9 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
       limitPrice: initialOrder.order_type === "limit" && initialOrder.limit_price != null
         ? String(initialOrder.limit_price)
         : "",
-      volume: restoredUi?.volume ?? String(DEFAULT_VOLUME_USD),
-      slPct: restoredUi?.slPct ?? (initialOrder.sl_pct != null ? String(Number(initialOrder.sl_pct.toFixed(4))) : String(DEFAULT_SL_PCT)),
-      tpPct: restoredUi?.tpPct ?? (initialOrder.tp_pct != null ? String(Number(initialOrder.tp_pct.toFixed(4))) : String(DEFAULT_TP_PCT)),
+      volume: String(initialOrder.volume_usd),
+      slPct: String(Number(initialOrder.sl_pct.toFixed(4))),
+      tpPct: String(Number(initialOrder.tp_pct.toFixed(4))),
       aiPanelOpen: restoredUi?.aiPanelOpen ?? false,
       aiPrompt: restoredUi?.aiPrompt ?? "",
       aiAnswer: restoredUi?.aiAnswer ?? "",
@@ -1213,6 +1262,9 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
       aiRec: restoredUi?.aiRec ?? null,
     };
   })();
+  // Заказ, переданный из списка (например, по клику в блоке «Ручные ордера»).
+  const prefillOrder = initialOrder ?? null;
+  const placedAt = prefillOrder != null ? (prefillOrder.claimed_at ?? prefillOrder.created_at) : null;
   const dialogScrollRef = useRef<HTMLDivElement | null>(null);
   const scrollSaveTimerRef = useRef<number | null>(null);
   const latestScrollTopRef = useRef(0);
@@ -1483,6 +1535,30 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   const tpPrice = priceBasis != null && tpNum != null
     ? side === "LONG" ? priceBasis * (1 + tpNum / 100) : priceBasis * (1 - tpNum / 100)
     : null;
+  // Граница отмены лимитного ордера — та же, что в bot/_limit_cancel_check:
+  // LONG: цена должна оставаться выше SL-границы (отмена при цене <= SL);
+  // SHORT: цена должна оставаться ниже TP-границы (отмена при цене >= TP).
+  const cancelPrice = orderType === "limit" && limitValid
+    ? (side === "LONG" ? slPrice : tpPrice)
+    : null;
+  // Оценка времени до достижения границы отмены по последним двум свечам.
+  const cancelEstimate = useMemo(() => {
+    if (cancelPrice == null || candles.length < 2) return null;
+    return estimateCancelCountdown(candles, cancelPrice, side);
+  }, [cancelPrice, candles, side]);
+  const cancelInfoText = useMemo(() => {
+    if (cancelPrice == null) return null;
+    const cond = side === "LONG" ? "≤" : "≥";
+    let text = `Отмена при цене ${cond} $${fmtPrice(cancelPrice)}`;
+    if (cancelEstimate != null) {
+      if (cancelEstimate.already) text += " — цена уже на границе, отмена сработает";
+      else {
+        const barsWord = cancelEstimate.bars === 1 ? "свеча" : "свечи";
+        text += ` — ≈ ${cancelEstimate.bars} ${barsWord} (≈ ${formatCountdownMinutes(cancelEstimate.minutes)}) до достижения`;
+      }
+    }
+    return text;
+  }, [cancelPrice, cancelEstimate, side]);
 
   // Для графика при открытой позиции берём реальные уровни активной ноги из
   // trades: после reverse они меняются, и пунктирные линии должны сдвигаться
@@ -1502,6 +1578,8 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
     : null;
   const chartSlPrice = activeTrade ? activeSlPrice : slPrice;
   const chartTpPrice = activeTrade ? activeTpPrice : tpPrice;
+  // Граница отмены рисуется отдельно (свой цвет), пока нет открытой позиции.
+  const chartCancelPrice = activeTrade ? null : cancelPrice;
   const chartDirection = activeTrade
     ? (String(activeTrade.direction ?? "").toUpperCase() === "SHORT" ? "SHORT" : "LONG")
     : side;
@@ -1980,6 +2058,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
             tpPrice={chartTpPrice}
             currentPrice={currentPrice}
             limitPrice={orderType === "limit" ? limitNum : null}
+            cancelPrice={chartCancelPrice}
             fullscreen={chartFullscreen}
             svgOutRef={aiChartRef}
           />
@@ -2438,6 +2517,15 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                     )}
                   </div>
                 </div>
+                {cancelInfoText != null && (
+                  <div className="rounded-md border border-orange-700/50 bg-orange-900/20 px-3 py-2 text-[11px] text-orange-100">
+                    <div className="font-semibold">Цена отмены (если не исполнится):</div>
+                    <div className="mt-0.5 font-mono">{cancelInfoText}</div>
+                    {placedAt != null && (
+                      <div className="mt-1 text-zinc-400">Поставлен: {fmtKyivShort(placedAt)}</div>
+                    )}
+                  </div>
+                )}
 
                 <div className="space-y-1.5 rounded-lg border border-zinc-800 bg-zinc-900/70 p-3 text-xs">
                   <div className="flex items-center justify-between gap-2">
