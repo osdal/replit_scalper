@@ -2463,7 +2463,12 @@ export default function Dashboard() {
             </thead>
             <tbody>
               {manualOrders.map((o) => (
-                <tr key={o.id} className="border-b border-zinc-800/50">
+                <tr
+                  key={o.id}
+                  onClick={() => setManualSymbol(o.symbol)}
+                  className="cursor-pointer border-b border-zinc-800/50"
+                  title="Открыть диалог ручного входа для символа"
+                >
                   <td className="px-3 py-2 font-mono text-xs text-zinc-400">{o.id}</td>
                   <td className="px-3 py-2 text-xs text-zinc-300">{o.symbol}</td>
                   <td className="px-3 py-2 text-xs text-zinc-300">{o.side}</td>
@@ -2477,7 +2482,7 @@ export default function Dashboard() {
                     {(o.status === "pending" || o.status === "claimed") && (
                       <button
                         type="button"
-                        onClick={() => void cancelManualOrderById(o.id)}
+                        onClick={(e) => { e.stopPropagation(); void cancelManualOrderById(o.id); }}
                         className="rounded border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300 transition hover:bg-zinc-800"
                       >
                         Отменить
