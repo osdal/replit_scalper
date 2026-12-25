@@ -152,8 +152,8 @@ export interface ManualOrder {
   created_at: string;
   claimed_at?: string | null;
   processed_at?: string | null;
-  // Время автоматической отмены по TTL (env MANUAL_ORDER_TTL_SEC /
-  // MANUAL_LIMIT_TTL_SEC; 0/null — TTL выключен).
+  // Время автоматической отмены по TTL (индивидуальный ttl_sec заявки или
+  // env MANUAL_ORDER_TTL_SEC / MANUAL_LIMIT_TTL_SEC; 0/null — TTL выключен).
   ttl_sec?: number | null;
   cancel_at?: string | null;
   limit_ttl_sec?: number | null;
@@ -168,6 +168,8 @@ export interface CreateManualOrderPayload {
   tp_pct: number;
   order_type?: ManualOrderType;
   limit_price?: number;
+  /** Индивидуальный TTL отмены лимита (сек); не задан — глобальный env. */
+  ttl_sec?: number;
 }
 
 export async function createManualOrder(

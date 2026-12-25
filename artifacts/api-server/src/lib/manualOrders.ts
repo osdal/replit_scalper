@@ -62,14 +62,36 @@ export function manualOrderTtlSec(): number {
   }
 }
 
+export const MANUAL_TTL_MIN_SEC = 60;
+export const MANUAL_TTL_MAX_SEC = 7 * 24 * 3600;
+
+/**
+ * Эффективный TTL заявки: индивидуальный (сохранён в строке, например из
+ * рекомендации Claude) важнее глобального env. Индивидуальный TTL хранится
+ * в секундах; допустимый диапазон проверяется при создании.
+ */
+export function effectiveManualTtlSec(
+  overrideSec: number | null | undefined,
+  fallbackSec: number,
+): number {
+  if (overrideSec != null && Number.isFinite(overrideSec) && overrideSec > 0) {
+    return overrideSec;
+  }
+  return fallbackSec;
+}
+
 /**
  * Время автоматической отмены заявки по TTL: created_at + TTL
  * (null, если TTL выключен или created_at неизвестен).
+ * overrideSec — индивидуальный TTL заявки (если задан).
  */
-export function manualOrderCancelAt(createdAtIso: string | null | undefined): string | null {
+export function manualOrderCancelAt(
+  createdAtIso: string | null | undefined,
+  overrideSec?: number | null,
+): string | null {
   if (!createdAtIso) return null;
-  const ttl = manualOrderTtlSec();
-  if (ttl <= 0) return null;
+  const ttl = effectiveManualTtlSec(overrideSec, manualOrderTtlSec());
+  if (!(ttl > 0)) return null;
   const t = Date.parse(createdAtIso);
   if (!Number.isFinite(t)) return null;
   return new Date(t + ttl * 1000).toISOString();
@@ -88,11 +110,14 @@ export function manualLimitTtlSec(): number {
   }
 }
 
-/** Время отмены занятого лимитного входа по этому TTL: claimed_at + TTL. */
-export function manualLimitCancelAt(claimedAtIso: string | null | undefined): string | null {
+/** Время отмены занятого лимитного входа по TTL: claimed_at + TTL. */
+export function manualLimitCancelAt(
+  claimedAtIso: string | null | undefined,
+  overrideSec?: number | null,
+): string | null {
   if (!claimedAtIso) return null;
-  const ttl = manualLimitTtlSec();
-  if (ttl <= 0) return null;
+  const ttl = effectiveManualTtlSec(overrideSec, manualLimitTtlSec());
+  if (!(ttl > 0)) return null;
   const t = Date.parse(claimedAtIso);
   if (!Number.isFinite(t)) return null;
   return new Date(t + ttl * 1000).toISOString();
@@ -107,15 +132,18 @@ export function manualLimitCancelAt(claimedAtIso: string | null | undefined): st
  */
 export async function sweepManualOrders(): Promise<void> {
   await ensureManualOrdersTable();
-  const ttl = manualOrderTtlSec();
-  if (!(ttl > 0)) return;
+  const globalOrderTtl = manualOrderTtlSec();
+  const globalLimitTtl = manualLimitTtlSec();
   const rows = await db.select().from(manualOrdersTable);
-  const cutoff = Date.now() - ttl * 1000;
+  const now = Date.now();
   const nowIso = new Date().toISOString();
   for (const row of rows) {
-    const created = Date.parse(row.created_at);
-    if (!Number.isFinite(created) || created >= cutoff) continue;
+    const override = row.ttl_sec != null && row.ttl_sec > 0 ? Number(row.ttl_sec) : null;
     if (row.status === "pending") {
+      const ttl = effectiveManualTtlSec(override, globalOrderTtl);
+      if (!(ttl > 0)) continue;
+      const created = Date.parse(row.created_at);
+      if (!Number.isFinite(created) || created + ttl * 1000 > now) continue;
       await db
         .update(manualOrdersTable)
         .set({
@@ -129,6 +157,13 @@ export async function sweepManualOrders(): Promise<void> {
       && (row.order_type || "market") === "limit"
       && !row.cancel_requested
     ) {
+      // Для занятого лимита отмена считается от claimed_at (как в боте и в
+      // UI limit_cancel_at), а не от created_at. Индивидуальный TTL (например,
+      // 1.5 ч из рекомендации Claude) перебивает глобальный env.
+      const ttl = effectiveManualTtlSec(override, globalLimitTtl);
+      if (!(ttl > 0)) continue;
+      const claimed = Date.parse(row.claimed_at ?? row.created_at);
+      if (!Number.isFinite(claimed) || claimed + ttl * 1000 > now) continue;
       // Уже поднятый флаг не переписываем каждые 5 секунд — иначе лишние
       // UPDATE'ы по всем старым claimed-лимитам на каждом тике sweep.
       await db

@@ -2321,6 +2321,7 @@ class OrderManager:
         requested_qty: float,
         limit_price: float,
         cancel_cb=None,
+        ttl_sec_override: Optional[float] = None,
     ) -> Tuple[float, float, str, str]:
         """Ждёт исполнения лимитного входа, опрашивая биржу.
 
@@ -2329,16 +2330,28 @@ class OrderManager:
           outcome="cancelled" — снят/истёк без исполнения;
           outcome="failed"    — отклонён биржей.
         cancel_cb() -> bool запрашивает отмену (пользователь/режим/остановка).
+        ttl_sec_override — индивидуальный TTL ожидания лимита (сек) из заявки
+          (например, рекомендация Claude «1-2 часа» → 5400); если не задан,
+          используется env MANUAL_LIMIT_TTL_SEC.
         """
         try:
             poll_sec = float(os.getenv("MANUAL_LIMIT_POLL_SEC", "1") or "1")
         except (TypeError, ValueError):
             poll_sec = 1.0
         poll_sec = max(0.5, min(poll_sec, 5.0))
-        try:
-            ttl_sec = float(os.getenv("MANUAL_LIMIT_TTL_SEC", "0") or "0")
-        except (TypeError, ValueError):
-            ttl_sec = 0.0
+        ttl_sec = 0.0
+        if ttl_sec_override is not None:
+            try:
+                candidate = float(ttl_sec_override)
+                if math.isfinite(candidate) and candidate > 0:
+                    ttl_sec = candidate
+            except (TypeError, ValueError):
+                ttl_sec = 0.0
+        if ttl_sec <= 0:
+            try:
+                ttl_sec = float(os.getenv("MANUAL_LIMIT_TTL_SEC", "0") or "0")
+            except (TypeError, ValueError):
+                ttl_sec = 0.0
         started = time.monotonic()
         last_status = None
         last_cancel_sent = 0.0
@@ -2462,6 +2475,7 @@ class OrderManager:
         entry_limit_price: Optional[float] = None,
         limit_placed_cb=None,
         limit_cancel_cb=None,
+        limit_ttl_sec: Optional[float] = None,
     ) -> Optional[Tuple[float, float]]:
         """Открывает позицию.
 
@@ -2480,7 +2494,8 @@ class OrderManager:
         entry_order_type="limit" + entry_limit_price — ручной лимитный вход:
         ордер ставится на бирже по цене лимита и ждёт исполнения (GTC), пока
         не исполнится или его не отменят (limit_cancel_cb / остановка/смена
-        режима). После исполнения SL/TP и трекер получают фактическую цену.
+        режима / TTL limit_ttl_sec). После исполнения SL/TP и трекер получают
+        фактическую цену.
         """
         self.last_open_error = None
         if mode is None:
@@ -2843,7 +2858,9 @@ class OrderManager:
                             )
                     try:
                         fill_qty, fill_px, outcome, detail = await self._wait_limit_entry_fill(
-                            order_id, order_qty, limit_px, cancel_cb=limit_cancel_cb,
+                            order_id, order_qty, limit_px,
+                            cancel_cb=limit_cancel_cb,
+                            ttl_sec_override=limit_ttl_sec,
                         )
                     except Exception:
                         # Непредвиденная ошибка ожидания: не оставляем живой

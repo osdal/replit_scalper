@@ -32,7 +32,13 @@ import {
   type MarketTimeframe,
 } from "./hooks/useApi";
 import { fmtKyivShort } from "./lib/kyivTime";
-import { manualOrderCancelDeadline } from "./lib/manualOrders";
+import {
+  clampManualCancelAfterSec,
+  formatDurationSec,
+  manualOrderCancelDeadline,
+  parseManualCancelAfterHint,
+  parseManualCancelAfterText,
+} from "./lib/manualOrders";
 
 const TIMEFRAMES: MarketTimeframe[] = ["5m", "15m", "1h", "4h", "1d"];
 const DEFAULT_SL_PCT = 0.5;
@@ -196,6 +202,7 @@ interface AiRecommendation {
   confidence: number | null;
   reason: string;
   invalidation: string;
+  cancelAfterSec: number | null;
 }
 
 interface AiPromptParams {
@@ -252,9 +259,10 @@ function buildAiPrompt({ symbol, timeframe, currentPrice, candles, indicators, t
     "4. Для limit цена entry должна быть конкретной ценой лимита. Для market entry может совпадать с текущей ценой.",
     "5. Уровни должны соответствовать видимой структуре графика и цене входа. Для LONG: sl < entry < tp. Для SHORT: tp < entry < sl.",
     "6. Если входить не стоит — direction WAIT, order_type/entry/sl/tp null.",
+    "7. Для лимитного ордера укажи в поле cancel_after рекомендуемое время ожидания исполнения до отмены — строкой вроде \"30 минут\", \"1-2 часа\" или \"90 минут\". Если за это время лимит не исполнится, ордер отменят. Если не уверен — \"30 минут\".",
     "",
     "Ответь СТРОГО одним JSON без markdown и без пояснений вокруг:",
-    '{"direction":"LONG|SHORT|WAIT","order_type":"market|limit|null","entry":123.45,"sl":120.0,"tp":130.0,"confidence":0.0,"reason":"кратко почему","invalidation":"условие отмены"}',
+    '{"direction":"LONG|SHORT|WAIT","order_type":"market|limit|null","entry":123.45,"sl":120.0,"tp":130.0,"confidence":0.0,"reason":"кратко почему","invalidation":"условие отмены","cancel_after":"1-2 часа"}',
     "Числа — обычные числа (не строки и не проценты). confidence — от 0 до 1.",
   );
   return lines.join("\n");
@@ -389,9 +397,59 @@ function parseAiPlainText(raw: string): { rec: AiRecommendation | null; error: s
       confidence: null,
       reason: direction === "WAIT" ? reason : "",
       invalidation: "",
+      cancelAfterSec: direction === "WAIT" ? null : parseManualCancelAfterHint(raw),
     },
     error: null,
   };
+}
+
+function extractAiCancelAfterSec(
+  obj: Record<string, unknown>,
+  reason: string,
+  invalidation: string,
+  raw: string,
+): number | null {
+  const secKeys = [
+    "cancel_after_sec", "cancel_after_seconds", "cancel_in_sec", "cancel_in_seconds",
+    "ttl_sec", "ttl_seconds", "limit_ttl_sec", "limit_ttl_seconds",
+  ];
+  for (const k of secKeys) {
+    if (!(k in obj)) continue;
+    const n = toAiNumber(obj[k]);
+    if (n == null) continue;
+    const v = clampManualCancelAfterSec(n);
+    if (v != null) return v;
+  }
+  const minKeys = [
+    "cancel_after_min", "cancel_after_mins", "cancel_after_minutes",
+    "cancel_in_min", "cancel_in_mins", "cancel_in_minutes",
+    "ttl_min", "ttl_mins", "ttl_minutes", "limit_ttl_min", "limit_ttl_minutes",
+  ];
+  for (const k of minKeys) {
+    if (!(k in obj)) continue;
+    const n = toAiNumber(obj[k]);
+    if (n == null) continue;
+    const v = clampManualCancelAfterSec(n * 60);
+    if (v != null) return v;
+  }
+  const textKeys = [
+    "cancel_after", "cancel_after_text", "cancel_time", "cancel_in",
+    "limit_cancel_after", "limit_ttl", "ttl", "cancel_condition",
+  ];
+  for (const k of textKeys) {
+    const val = obj[k];
+    if (typeof val !== "string") continue;
+    const v = parseManualCancelAfterText(val);
+    if (v != null) return v;
+  }
+  // Если Claude не заполнил отдельное поле, ищем время в тексте обоснования
+  // или условия отмены (например, «если за 1-2 часа не исполнится»).
+  for (const text of [invalidation, reason]) {
+    if (!text) continue;
+    const v = parseManualCancelAfterText(text);
+    if (v != null) return v;
+  }
+  return parseManualCancelAfterHint(raw);
 }
 
 function parseAiRecommendation(raw: string): { rec: AiRecommendation | null; error: string | null } {
@@ -460,6 +518,9 @@ function parseAiRecommendation(raw: string): { rec: AiRecommendation | null; err
   const reason = Array.isArray(reasonRaw) ? reasonRaw.map(String).join("; ") : String(reasonRaw ?? "");
   const invalidationRaw = obj.invalidation ?? obj.invalidation_condition ?? obj.cancel_if ?? "";
   const invalidation = Array.isArray(invalidationRaw) ? invalidationRaw.map(String).join("; ") : String(invalidationRaw ?? "");
+  const cancelAfterSec = direction === "WAIT"
+    ? null
+    : extractAiCancelAfterSec(obj, reason, invalidation, raw);
   if (direction !== "WAIT") {
     if (sl == null || sl <= 0 || tp == null || tp <= 0) {
       return { rec: null, error: "Для LONG/SHORT нужны положительные абсолютные цены sl и tp." };
@@ -482,6 +543,7 @@ function parseAiRecommendation(raw: string): { rec: AiRecommendation | null; err
       confidence: confidence != null && Number.isFinite(confidence) ? confidence : null,
       reason,
       invalidation,
+      cancelAfterSec,
     },
     error: null,
   };
@@ -501,6 +563,7 @@ interface SavedManualUi {
   aiAnswer: string;
   aiApplied: string | null;
   aiRec: AiRecommendation | null;
+  limitTtlSec: number | null;
 }
 
 function storageGet(key: string): string | null {
@@ -561,6 +624,7 @@ function loadManualUi(symbol: string): SavedManualUi | null {
           confidence: typeof r.confidence === "number" && Number.isFinite(r.confidence) ? r.confidence : null,
           reason: typeof r.reason === "string" ? r.reason : "",
           invalidation: typeof r.invalidation === "string" ? r.invalidation : "",
+          cancelAfterSec: savedNum(r.cancelAfterSec),
         };
       }
     }
@@ -578,6 +642,7 @@ function loadManualUi(symbol: string): SavedManualUi | null {
       aiAnswer: typeof parsed.aiAnswer === "string" ? parsed.aiAnswer : "",
       aiApplied: typeof parsed.aiApplied === "string" ? parsed.aiApplied : null,
       aiRec,
+      limitTtlSec: savedNum(parsed.limitTtlSec),
     };
   } catch {
     return null;
@@ -1233,6 +1298,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
       aiAnswer: restoredUi?.aiAnswer ?? "",
       aiApplied: restoredUi?.aiApplied ?? null,
       aiRec: restoredUi?.aiRec ?? null,
+      limitTtlSec: null,
     };
   })();
   // Заказ, переданный из списка (например, по клику в блоке «Ручные ордера»).
@@ -1254,6 +1320,9 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   const [volume, setVolume] = useState(ui?.volume ?? String(DEFAULT_VOLUME_USD));
   const [slPct, setSlPct] = useState(ui?.slPct ?? String(DEFAULT_SL_PCT));
   const [tpPct, setTpPct] = useState(ui?.tpPct ?? String(DEFAULT_TP_PCT));
+  // Индивидуальный TTL отмены лимита из рекомендации Claude (секунды);
+  // null — использовать глобальный TTL из настроек.
+  const [limitTtlSec, setLimitTtlSec] = useState<number | null>(ui?.limitTtlSec ?? null);
   const [submitting, setSubmitting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -1328,9 +1397,10 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
       aiAnswer,
       aiApplied,
       aiRec,
+      limitTtlSec,
     };
     storageSet(MANUAL_UI_KEY, JSON.stringify(snapshot));
-  }, [symbol, timeframe, side, orderType, limitPrice, volume, slPct, tpPct, aiPanelOpen, aiPrompt, aiAnswer, aiApplied, aiRec]);
+  }, [symbol, timeframe, side, orderType, limitPrice, volume, slPct, tpPct, aiPanelOpen, aiPrompt, aiAnswer, aiApplied, aiRec, limitTtlSec]);
 
   // Восстанавливаем позицию прокрутки диалога после перезагрузки.
   useEffect(() => {
@@ -1807,13 +1877,18 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
     } else {
       setOrderType("market");
     }
+    const nextLimitTtlSec = nextOrderType === "limit" ? rec.cancelAfterSec : null;
+    setLimitTtlSec(nextLimitTtlSec);
     setSide(rec.direction);
     setSlPct(String(Number(nextSlPct.toFixed(4))));
     setTpPct(String(Number(nextTpPct.toFixed(4))));
     const orderTypeText = nextOrderType === "limit"
       ? `лимит $${fmtPrice(nextLimitPrice)}`
       : "рынок";
-    setAiApplied(`Подставлено: ${rec.direction}, ${orderTypeText}, SL ${nextSlPct.toFixed(2)}% ($${fmtPrice(rec.sl)}), TP ${nextTpPct.toFixed(2)}% ($${fmtPrice(rec.tp)}) от $${fmtPrice(formBasis)}. Проверьте вручную и отправьте ордер.`);
+    const ttlText = nextLimitTtlSec != null
+      ? `, отмена лимита через ${formatDurationSec(nextLimitTtlSec)} (по Claude)`
+      : "";
+    setAiApplied(`Подставлено: ${rec.direction}, ${orderTypeText}${ttlText}, SL ${nextSlPct.toFixed(2)}% ($${fmtPrice(rec.sl)}), TP ${nextTpPct.toFixed(2)}% ($${fmtPrice(rec.tp)}) от $${fmtPrice(formBasis)}. Проверьте вручную и отправьте ордер.`);
     if (!orderBusy) setOrder(null);
     setSubmitError(null);
   };
@@ -1875,6 +1950,9 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
         order_type: orderType,
         ...(orderType === "limit" && limitNum != null
           ? { limit_price: Number(limitNum) }
+          : {}),
+        ...(orderType === "limit" && limitTtlSec != null
+          ? { ttl_sec: limitTtlSec }
           : {}),
       });
       setOrder(r.order);
@@ -2269,6 +2347,9 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                           {aiRec.limitPrice != null && <span className="text-amber-300">limit ${fmtPrice(aiRec.limitPrice)}</span>}
                           {aiRec.sl != null && <span className="text-red-300">SL ${fmtPrice(aiRec.sl)}</span>}
                           {aiRec.tp != null && <span className="text-emerald-300">TP ${fmtPrice(aiRec.tp)}</span>}
+                          {aiRec.cancelAfterSec != null && (
+                            <span className="text-orange-300">отмена через {formatDurationSec(aiRec.cancelAfterSec)}</span>
+                          )}
                           {aiRec.confidence != null && (
                             <span className="text-zinc-400">confidence {Math.round(aiRec.confidence * 100)}%</span>
                           )}
@@ -2396,6 +2477,18 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                           {side === "LONG"
                             ? "Лимит на уровне/выше рынка — исполнится сразу как рыночный."
                             : "Лимит на уровне/ниже рынка — исполнится сразу как рыночный."}
+                        </div>
+                      )}
+                      {limitTtlSec != null && (
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-amber-300">
+                          <span>Отмена по рекомендации Claude: через {formatDurationSec(limitTtlSec)}</span>
+                          <button
+                            type="button"
+                            onClick={() => setLimitTtlSec(null)}
+                            className="text-zinc-400 underline decoration-dotted hover:text-zinc-200"
+                          >
+                            сбросить
+                          </button>
                         </div>
                       )}
                     </div>
@@ -2554,7 +2647,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
             <div className="mt-4 flex flex-col gap-2 border-t border-zinc-800 pt-3 sm:flex-row sm:items-center sm:justify-between">
               <p className="text-[11px] text-zinc-500">
                 {orderType === "limit"
-                  ? "Лимит встанет на бирже по указанной цене и будет ждать исполнения или отмены. Вход одноразовый: после исполнения TP1 закрывает 100% позиции, далее работает обычная логика бота; после закрытия вход не переоткрывается."
+                  ? `Лимит встанет на бирже по указанной цене и будет ждать исполнения или отмены${limitTtlSec != null ? ` (отмена через ${formatDurationSec(limitTtlSec)} по рекомендации Claude)` : ""}. Вход одноразовый: после исполнения TP1 закрывает 100% позиции, далее работает обычная логика бота; после закрытия вход не переоткрывается.`
                   : "Вход одноразовый: TP1 закрывает 100% позиции. После SL дальше работает обычная reverse-цепочка, expiry и min-profit логика бота. После закрытия вход не переоткрывается автоматически."}
               </p>
               <Button

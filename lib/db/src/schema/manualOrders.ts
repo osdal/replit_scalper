@@ -18,7 +18,8 @@ export const MANUAL_ORDERS_CREATE_SQL = `CREATE TABLE IF NOT EXISTS manual_order
   claim_token TEXT,
   created_at TEXT NOT NULL,
   claimed_at TEXT,
-  processed_at TEXT
+  processed_at TEXT,
+  ttl_sec INTEGER
 )`;
 
 export const MANUAL_ORDERS_MIGRATIONS: string[] = [
@@ -30,6 +31,7 @@ export const MANUAL_ORDERS_MIGRATIONS: string[] = [
   "ALTER TABLE manual_orders ADD COLUMN claim_token TEXT",
   "ALTER TABLE manual_orders ADD COLUMN claimed_at TEXT",
   "ALTER TABLE manual_orders ADD COLUMN processed_at TEXT",
+  "ALTER TABLE manual_orders ADD COLUMN ttl_sec INTEGER",
 ];
 
 export const manualOrdersTable = sqliteTable("manual_orders", {
@@ -49,6 +51,7 @@ export const manualOrdersTable = sqliteTable("manual_orders", {
   created_at:   text("created_at").notNull(),
   claimed_at:   text("claimed_at"),
   processed_at: text("processed_at"),
+  ttl_sec:      integer("ttl_sec"),              // индивидуальный TTL отмены (сек), null = глобальный env
 });
 
 export type ManualOrderRow = typeof manualOrdersTable.$inferSelect;

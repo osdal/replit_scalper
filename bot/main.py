@@ -5657,6 +5657,7 @@ async def _run_live_or_paper(
                     await _ack("failed", note="invalid order_type")
                     continue
                 limit_price = None
+                limit_ttl_sec = None
                 if order_type == "limit":
                     try:
                         limit_price = float(order.get("limit_price") or 0.0)
@@ -5665,6 +5666,19 @@ async def _run_live_or_paper(
                     if limit_price is None or not (limit_price > 0) or limit_price == float("inf"):
                         await _ack("failed", note="invalid limit_price")
                         continue
+                    # Индивидуальный TTL отмены лимита из заявки (например,
+                    # рекомендация Claude «1-2 часа» → 5400 сек). Если API не
+                    # прислал его, используется env MANUAL_LIMIT_TTL_SEC.
+                    raw_limit_ttl = order.get("limit_ttl_sec")
+                    if raw_limit_ttl is None:
+                        raw_limit_ttl = order.get("ttl_sec")
+                    if raw_limit_ttl is not None:
+                        try:
+                            ttl_val = float(raw_limit_ttl)
+                            if ttl_val > 0 and ttl_val < 1e9:
+                                limit_ttl_sec = ttl_val
+                        except (TypeError, ValueError):
+                            limit_ttl_sec = None
 
                 # ARM-гейт (live): ручной вход тоже требует armed.
                 if os.getenv("REQUIRE_ARM", "false").lower() == "true" and not await _is_armed(cfg, log):
@@ -5782,6 +5796,7 @@ async def _run_live_or_paper(
                     entry_limit_price=limit_price,
                     limit_placed_cb=_limit_placed if order_type == "limit" else None,
                     limit_cancel_cb=_limit_cancel_check if order_type == "limit" else None,
+                    limit_ttl_sec=limit_ttl_sec if order_type == "limit" else None,
                 )
                 if result is None:
                     reason = getattr(order_mgr, "last_open_error", None) or "open_failed"

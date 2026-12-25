@@ -36,16 +36,31 @@
 
 `artifacts/api-server/src/lib/manualOrders.ts`:
 - `sweepManualOrders()` — периодический (интервал `MANUAL_ORDER_SWEEP_SEC`, по умолчанию 5 сек).
-- TTL задаётся env `MANUAL_ORDER_TTL_SEC` (секунды; по умолчанию выключено, т.е. `0`).
+- Глобальный TTL задаётся env `MANUAL_ORDER_TTL_SEC` (секунды; по умолчанию выключено, т.е. `0`).
 
 Правила:
-- заявка `pending` и старше TTL → `status = 'cancelled'`, note `cancelled: ttl`;
-- заявка `claimed` и старше TTL → `cancel_requested = 1`; бот снимет
+- заявка `pending` и старше TTL от `created_at` → `status = 'cancelled'`, note `cancelled: ttl`;
+- заявка `claimed`-лимит и старше TTL от `claimed_at` → `cancel_requested = 1`; бот снимет
   биржевой лимит и зафиксирует `cancelled`.
 
 Дополнительно у бота уже есть собственный TTL для занятых лимитов:
 env `MANUAL_LIMIT_TTL_SEC` (секунды, по умолчанию `0` = выключено),
 обрабатывается в `bot/order_manager.py::_wait_limit_entry_fill`.
+
+### Индивидуальный TTL из рекомендации Claude
+
+Для лимитного ордера TTL может быть задан индивидуально при создании
+(`POST /api/manual-orders`, поле `ttl_sec`). Диалог ручного входа берёт его
+из ответа Claude: в промпте есть поле `cancel_after` (например, `"1-2 часа"`),
+а если Claude написал время в `invalidation`/`reason`/тексте ответа, оно тоже
+распознаётся. Для диапазона берётся середина: `1-2 часа` → `90 мин` (`5400` сек).
+
+- Допустимый диапазон `ttl_sec`: от `60` сек (1 мин) до `604800` сек (7 дней).
+- Приоритет: индивидуальный `ttl_sec` заявки → иначе глобальный env
+  (`MANUAL_ORDER_TTL_SEC` для `pending`, `MANUAL_LIMIT_TTL_SEC` для `claimed`-лимита).
+- Бот получает эффективный `limit_ttl_sec` в ответе `claim` и использует его
+  в `_wait_limit_entry_fill` вместо фиксированного env.
+- Если Claude не указал время, используется глобальный TTL (30 мин в текущем деплое).
 
 ## 4. Существующие (не новые) причины отмены
 
@@ -68,8 +83,10 @@ env `MANUAL_LIMIT_TTL_SEC` (секунды, по умолчанию `0` = вык
   по TTL (если TTL задан). Если ордер уже завершён, выводится его статус,
   а прошедший срок помечается «(срок истёк)». После отправки нового ордера
   из предзаполненной формы показываются цена/время уже нового ордера.
+  Под полем цены лимита показывается распознанное время отмены из
+  рекомендации Claude (с кнопкой сброса к глобальному TTL).
 - API: `GET /api/manual-orders` (список), `GET /api/manual-orders/:id`
   (детали), `POST /api/manual-orders/:id/cancel` (ручная отмена).
-  В JSON каждой заявки есть `ttl_sec`, `cancel_at` (created_at + TTL)
-  и, для занятых лимитных входов, `limit_ttl_sec`, `limit_cancel_at`
-  (claimed_at + TTL).
+  В JSON каждой заявки есть эффективные `ttl_sec`, `cancel_at`
+  (created_at + TTL) и, для занятых лимитных входов, `limit_ttl_sec`,
+  `limit_cancel_at` (claimed_at + TTL) — с учётом индивидуального `ttl_sec`.

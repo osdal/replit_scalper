@@ -4,10 +4,13 @@ import { and, desc, eq } from "drizzle-orm";
 import { getAutoMode } from "../lib/autoMode";
 import {
   ensureManualOrdersTable,
+  effectiveManualTtlSec,
   manualOrderCancelAt,
   manualOrderTtlSec,
   manualLimitCancelAt,
   manualLimitTtlSec,
+  MANUAL_TTL_MIN_SEC,
+  MANUAL_TTL_MAX_SEC,
 } from "../lib/manualOrders";
 import { startBotProcess } from "./bots";
 import { logger } from "../lib/logger";
@@ -31,6 +34,9 @@ function serializeOrder(row: typeof manualOrdersTable.$inferSelect) {
   if (row.result) {
     try { result = JSON.parse(row.result); } catch { result = row.result; }
   }
+  const override = row.ttl_sec != null && row.ttl_sec > 0 ? Number(row.ttl_sec) : null;
+  const ttlSec = effectiveManualTtlSec(override, manualOrderTtlSec());
+  const limitTtlSec = effectiveManualTtlSec(override, manualLimitTtlSec());
   return {
     id: row.id,
     symbol: row.symbol,
@@ -49,10 +55,12 @@ function serializeOrder(row: typeof manualOrdersTable.$inferSelect) {
     processed_at: row.processed_at,
     // Время автоматической отмены: по TTL заявки (от created_at) и, для
     // занятых лимитных входов, от claimed_at (ожидание fill на бирже).
-    ttl_sec: manualOrderTtlSec(),
-    cancel_at: manualOrderCancelAt(row.created_at),
-    limit_ttl_sec: manualLimitTtlSec(),
-    limit_cancel_at: manualLimitCancelAt(row.claimed_at),
+    // Если у заявки есть индивидуальный TTL (например, из рекомендации Claude
+    // «1-2 часа»), берётся он, иначе глобальный env.
+    ttl_sec: ttlSec,
+    cancel_at: manualOrderCancelAt(row.created_at, override),
+    limit_ttl_sec: limitTtlSec,
+    limit_cancel_at: manualLimitCancelAt(row.claimed_at, override),
   };
 }
 
@@ -100,10 +108,25 @@ router.post("/", async (req, res) => {
     }
     const orderType = orderTypeRaw;
     let limitPrice: number | null = null;
+    let ttlSec: number | null = null;
     if (orderType === "limit") {
       limitPrice = parseNum(b.limit_price ?? b.price);
       if (!Number.isFinite(limitPrice) || limitPrice <= 0) {
         return res.status(400).json({ ok: false, error: "limit_price must be > 0 for limit order" });
+      }
+      // Индивидуальный TTL отмены лимита (секунды) — например, вычисленный
+      // из рекомендации Claude «1-2 часа» (середина = 90 мин). Если не задан,
+      // действует глобальный MANUAL_ORDER_TTL_SEC / MANUAL_LIMIT_TTL_SEC.
+      const ttlRaw = b.ttl_sec ?? b.cancel_after_sec;
+      if (ttlRaw !== undefined && ttlRaw !== null && ttlRaw !== "") {
+        const ttlNum = parseNum(ttlRaw);
+        if (!Number.isFinite(ttlNum) || ttlNum < MANUAL_TTL_MIN_SEC || ttlNum > MANUAL_TTL_MAX_SEC) {
+          return res.status(400).json({
+            ok: false,
+            error: `ttl_sec must be between ${MANUAL_TTL_MIN_SEC} and ${MANUAL_TTL_MAX_SEC}`,
+          });
+        }
+        ttlSec = Math.round(ttlNum);
       }
     }
 
@@ -141,6 +164,7 @@ router.post("/", async (req, res) => {
         tp_pct: tpPct,
         order_type: orderType,
         limit_price: limitPrice,
+        ttl_sec: ttlSec,
         status: "pending",
         created_at: now,
       })
@@ -160,7 +184,7 @@ router.post("/", async (req, res) => {
       });
     }
     logger.info(
-      { orderId: row.id, symbol, side, volumeUsd, slPct, tpPct, orderType, limitPrice },
+      { orderId: row.id, symbol, side, volumeUsd, slPct, tpPct, orderType, limitPrice, ttlSec },
       "[manual-orders] queued",
     );
     return res.status(201).json({ ok: true, order: serializeOrder(row) });
