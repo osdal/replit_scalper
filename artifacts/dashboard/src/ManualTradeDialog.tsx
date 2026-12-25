@@ -24,6 +24,7 @@ import {
   fetchMarketCandles,
   fetchTickerPrice,
   fetchTrades,
+  type ManualInvalidationCondition,
   type ManualOrder,
   type ManualOrderSide,
   type ManualOrderType,
@@ -35,9 +36,12 @@ import { fmtKyivShort } from "./lib/kyivTime";
 import {
   clampManualCancelAfterSec,
   formatDurationSec,
+  formatManualInvalidationConditions,
   manualOrderCancelDeadline,
+  normalizeManualInvalidationConditions,
   parseManualCancelAfterHint,
   parseManualCancelAfterText,
+  parseManualInvalidationText,
 } from "./lib/manualOrders";
 
 const TIMEFRAMES: MarketTimeframe[] = ["5m", "15m", "1h", "4h", "1d"];
@@ -202,6 +206,7 @@ interface AiRecommendation {
   confidence: number | null;
   reason: string;
   invalidation: string;
+  invalidationConditions: ManualInvalidationCondition[];
   cancelAfterSec: number | null;
 }
 
@@ -259,10 +264,17 @@ function buildAiPrompt({ symbol, timeframe, currentPrice, candles, indicators, t
     "4. Для limit цена entry должна быть конкретной ценой лимита. Для market entry может совпадать с текущей ценой.",
     "5. Уровни должны соответствовать видимой структуре графика и цене входа. Для LONG: sl < entry < tp. Для SHORT: tp < entry < sl.",
     "6. Если входить не стоит — direction WAIT, order_type/entry/sl/tp null.",
-    "7. Для лимитного ордера укажи в поле cancel_after рекомендуемое время ожидания исполнения до отмены — строкой вроде \"30 минут\", \"1-2 часа\" или \"90 минут\". Если за это время лимит не исполнится, ордер отменят. Если не уверен — \"30 минут\".",
+    "7. Для лимитного ордера укажи в поле cancel_after рекомендуемое время ожидания исполнения до отмены — строкой вроде \"30 минут\", \"1-2 часа\" или \"90 минут\". Если за это время лимит не исполнится, ордер отменят. Если не уверен — \"30 минут\". Для market поле cancel_after не используется.",
+    "8. Для лимитного ордера обязательно заполни поле invalidation (краткое текстовое условие отмены до исполнения) и поле invalidation_conditions — массив структурированных условий отмены. Каждое условие — объект строго вида {\"type\":\"...\",\"timeframe\":\"...\"|null,\"price\":число}. Допустимые type:",
+    "   • close_below — закрытие свечи таймфрейма timeframe ниже price (timeframe обязателен);",
+    "   • close_above — закрытие свечи таймфрейма timeframe выше price (timeframe обязателен);",
+    "   • price_below — текущая рыночная цена ниже/равна price (timeframe: null);",
+    "   • price_above — текущая рыночная цена выше/равна price (timeframe: null).",
+    "   Таймфрейм для close_* — строка из: 5m, 15m, 1h, 4h, 1d. price — абсолютная цена числом (не строкой и не процентом). Пример: «закрытие 15m ниже 30.60» → {\"type\":\"close_below\",\"timeframe\":\"15m\",\"price\":30.60}; «уход цены выше 31.20 без касания лимита» → {\"type\":\"price_above\",\"timeframe\":null,\"price\":31.20}.",
+    "9. В invalidation_conditions указывай только дополнительные причины отмены ещё не исполненного лимита. Не дублируй в них SL/TP — они уже заданы в полях sl и tp. Если условий отмены нет, для market/WAIT или пустого списка верни invalidation_conditions: [].",
     "",
     "Ответь СТРОГО одним JSON без markdown и без пояснений вокруг:",
-    '{"direction":"LONG|SHORT|WAIT","order_type":"market|limit|null","entry":123.45,"sl":120.0,"tp":130.0,"confidence":0.0,"reason":"кратко почему","invalidation":"условие отмены","cancel_after":"1-2 часа"}',
+    '{"direction":"LONG|SHORT|WAIT","order_type":"market|limit|null","entry":123.45,"sl":120.0,"tp":130.0,"confidence":0.0,"reason":"кратко почему","invalidation":"до исполнения: закрытие 15m ниже 120.5 или цена выше 130.0","invalidation_conditions":[{"type":"close_below","timeframe":"15m","price":120.5},{"type":"price_above","timeframe":null,"price":130.0}],"cancel_after":"1-2 часа"}',
     "Числа — обычные числа (не строки и не проценты). confidence — от 0 до 1.",
   );
   return lines.join("\n");
@@ -397,6 +409,7 @@ function parseAiPlainText(raw: string): { rec: AiRecommendation | null; error: s
       confidence: null,
       reason: direction === "WAIT" ? reason : "",
       invalidation: "",
+      invalidationConditions: [],
       cancelAfterSec: direction === "WAIT" ? null : parseManualCancelAfterHint(raw),
     },
     error: null,
@@ -528,6 +541,14 @@ function parseAiRecommendation(raw: string): { rec: AiRecommendation | null; err
   const reason = Array.isArray(reasonRaw) ? reasonRaw.map(String).join("; ") : String(reasonRaw ?? "");
   const invalidationRaw = obj.invalidation ?? obj.invalidation_condition ?? obj.cancel_if ?? "";
   const invalidation = Array.isArray(invalidationRaw) ? invalidationRaw.map(String).join("; ") : String(invalidationRaw ?? "");
+  const invalidationConditionsRaw =
+    obj.invalidation_conditions ?? obj.invalidationconditions ?? obj.cancel_conditions ?? obj.invalidation_rules;
+  let invalidationConditions = normalizeManualInvalidationConditions(invalidationConditionsRaw);
+  if (invalidationConditions.length === 0 && invalidation.trim()) {
+    // Запасной разбор, если Claude ответил по старой схеме без
+    // invalidation_conditions, но написал условие текстом.
+    invalidationConditions = parseManualInvalidationText(invalidation);
+  }
   const cancelAfterSec = direction === "WAIT"
     ? null
     : extractAiCancelAfterSec(obj, reason, invalidation, raw);
@@ -553,6 +574,7 @@ function parseAiRecommendation(raw: string): { rec: AiRecommendation | null; err
       confidence: confidence != null && Number.isFinite(confidence) ? confidence : null,
       reason,
       invalidation,
+      invalidationConditions,
       cancelAfterSec,
     },
     error: null,
@@ -574,6 +596,8 @@ interface SavedManualUi {
   aiApplied: string | null;
   aiRec: AiRecommendation | null;
   limitTtlSec: number | null;
+  invalidationText: string;
+  invalidationConditions: ManualInvalidationCondition[];
 }
 
 function storageGet(key: string): string | null {
@@ -634,6 +658,7 @@ function loadManualUi(symbol: string): SavedManualUi | null {
           confidence: typeof r.confidence === "number" && Number.isFinite(r.confidence) ? r.confidence : null,
           reason: typeof r.reason === "string" ? r.reason : "",
           invalidation: typeof r.invalidation === "string" ? r.invalidation : "",
+          invalidationConditions: normalizeManualInvalidationConditions(r.invalidationConditions),
           cancelAfterSec: savedNum(r.cancelAfterSec),
         };
       }
@@ -653,6 +678,13 @@ function loadManualUi(symbol: string): SavedManualUi | null {
       aiApplied: typeof parsed.aiApplied === "string" ? parsed.aiApplied : null,
       aiRec,
       limitTtlSec: savedNum(parsed.limitTtlSec),
+      invalidationText:
+        typeof parsed.invalidationText === "string"
+          ? parsed.invalidationText
+          : (aiRec?.invalidation ?? ""),
+      invalidationConditions: normalizeManualInvalidationConditions(
+        parsed.invalidationConditions ?? aiRec?.invalidationConditions ?? [],
+      ),
     };
   } catch {
     return null;
@@ -1309,6 +1341,8 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
       aiApplied: restoredUi?.aiApplied ?? null,
       aiRec: restoredUi?.aiRec ?? null,
       limitTtlSec: null,
+      invalidationText: "",
+      invalidationConditions: [],
     };
   })();
   // Заказ, переданный из списка (например, по клику в блоке «Ручные ордера»).
@@ -1333,6 +1367,11 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   // Индивидуальный TTL отмены лимита из рекомендации Claude (секунды);
   // null — использовать глобальный TTL из настроек.
   const [limitTtlSec, setLimitTtlSec] = useState<number | null>(ui?.limitTtlSec ?? null);
+  // Условия дополнительной отмены лимита до исполнения (из ответа Claude).
+  const [invalidationText, setInvalidationText] = useState<string>(ui?.invalidationText ?? "");
+  const [invalidationConditions, setInvalidationConditions] = useState<ManualInvalidationCondition[]>(
+    ui?.invalidationConditions ?? [],
+  );
   const [submitting, setSubmitting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -1408,9 +1447,11 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
       aiApplied,
       aiRec,
       limitTtlSec,
+      invalidationText,
+      invalidationConditions,
     };
     storageSet(MANUAL_UI_KEY, JSON.stringify(snapshot));
-  }, [symbol, timeframe, side, orderType, limitPrice, volume, slPct, tpPct, aiPanelOpen, aiPrompt, aiAnswer, aiApplied, aiRec, limitTtlSec]);
+  }, [symbol, timeframe, side, orderType, limitPrice, volume, slPct, tpPct, aiPanelOpen, aiPrompt, aiAnswer, aiApplied, aiRec, limitTtlSec, invalidationText, invalidationConditions]);
 
   // Восстанавливаем позицию прокрутки диалога после перезагрузки.
   useEffect(() => {
@@ -1615,6 +1656,14 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
     () => manualOrderCancelDeadline(sourceOrder),
     [sourceOrder],
   );
+  // Условия отмены: для созданного/предзаполненного ордера показываем
+  // сохранённые в нём (и проверяемые ботом), для новой формы — из Claude.
+  const orderInvalidationConditions = sourceOrder
+    ? normalizeManualInvalidationConditions(sourceOrder.invalidation_conditions)
+    : (orderType === "limit" ? invalidationConditions : []);
+  const orderInvalidationText = sourceOrder
+    ? (sourceOrder.invalidation ?? "")
+    : (orderType === "limit" ? invalidationText : "");
   // Не useMemo: проверка «срок истёк» должна пересчитываться на каждом рендере.
   const cancelInfoText = (() => {
     if (cancelPrice == null) return null;
@@ -1889,6 +1938,8 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
     }
     const nextLimitTtlSec = nextOrderType === "limit" ? rec.cancelAfterSec : null;
     setLimitTtlSec(nextLimitTtlSec);
+    setInvalidationText(nextOrderType === "limit" ? rec.invalidation : "");
+    setInvalidationConditions(nextOrderType === "limit" ? rec.invalidationConditions : []);
     setSide(rec.direction);
     setSlPct(String(Number(nextSlPct.toFixed(4))));
     setTpPct(String(Number(nextTpPct.toFixed(4))));
@@ -1898,7 +1949,10 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
     const ttlText = nextLimitTtlSec != null
       ? `, отмена лимита через ${formatDurationSec(nextLimitTtlSec)} (по Claude)`
       : "";
-    setAiApplied(`Подставлено: ${rec.direction}, ${orderTypeText}${ttlText}, SL ${nextSlPct.toFixed(2)}% ($${fmtPrice(rec.sl)}), TP ${nextTpPct.toFixed(2)}% ($${fmtPrice(rec.tp)}) от $${fmtPrice(formBasis)}. Проверьте вручную и отправьте ордер.`);
+    const invText = nextOrderType === "limit" && rec.invalidationConditions.length > 0
+      ? `, доп. отмена: ${formatManualInvalidationConditions(rec.invalidationConditions)}`
+      : "";
+    setAiApplied(`Подставлено: ${rec.direction}, ${orderTypeText}${ttlText}${invText}, SL ${nextSlPct.toFixed(2)}% ($${fmtPrice(rec.sl)}), TP ${nextTpPct.toFixed(2)}% ($${fmtPrice(rec.tp)}) от $${fmtPrice(formBasis)}. Проверьте вручную и отправьте ордер.`);
     if (!orderBusy) setOrder(null);
     setSubmitError(null);
   };
@@ -1963,6 +2017,12 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
           : {}),
         ...(orderType === "limit" && limitTtlSec != null
           ? { ttl_sec: limitTtlSec }
+          : {}),
+        ...(orderType === "limit" && invalidationText.trim()
+          ? { invalidation: invalidationText.trim() }
+          : {}),
+        ...(orderType === "limit" && invalidationConditions.length > 0
+          ? { invalidation_conditions: invalidationConditions }
           : {}),
       });
       setOrder(r.order);
@@ -2366,6 +2426,11 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                         </div>
                         {aiRec.reason && <div className="mt-1 text-zinc-400">Причина: {aiRec.reason}</div>}
                         {aiRec.invalidation && <div className="mt-0.5 text-amber-300/90">Отмена: {aiRec.invalidation}</div>}
+                        {aiRec.invalidationConditions.length > 0 && (
+                          <div className="mt-0.5 font-mono text-[10px] text-orange-300">
+                            Условия отмены: {formatManualInvalidationConditions(aiRec.invalidationConditions)}
+                          </div>
+                        )}
                       </div>
                     )}
                     {aiApplied && (
@@ -2501,6 +2566,20 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                           </button>
                         </div>
                       )}
+                      {invalidationConditions.length > 0 && (
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-orange-300">
+                          <span>
+                            Отмена до исполнения: {formatManualInvalidationConditions(invalidationConditions)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setInvalidationConditions([])}
+                            className="text-zinc-400 underline decoration-dotted hover:text-zinc-200"
+                          >
+                            сбросить
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -2620,6 +2699,14 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                   <div className="rounded-md border border-orange-700/50 bg-orange-900/20 px-3 py-2 text-[11px] text-orange-100">
                     <div className="font-semibold">Цена отмены (если не исполнится):</div>
                     <div className="mt-0.5 font-mono">{cancelInfoText}</div>
+                    {orderInvalidationConditions.length > 0 && (
+                      <div className="mt-1 text-amber-200/90">
+                        Доп. отмена до исполнения: {formatManualInvalidationConditions(orderInvalidationConditions)}
+                      </div>
+                    )}
+                    {orderInvalidationConditions.length === 0 && orderInvalidationText && (
+                      <div className="mt-1 text-amber-200/90">Условие отмены: {orderInvalidationText}</div>
+                    )}
                     {(sourceStatusLabel != null || placedAt != null) && (
                       <div className="mt-1 text-zinc-400">
                         {sourceStatusLabel != null ? `Ордер: ${sourceStatusLabel}` : ""}

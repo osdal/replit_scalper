@@ -1,4 +1,4 @@
-import type { ManualOrder } from "../hooks/useApi";
+import type { ManualInvalidationCondition, ManualOrder } from "../hooks/useApi";
 
 /**
  * Граница отмены лимитного ручного ордера — та же формула, что в
@@ -161,4 +161,193 @@ export function formatDurationSec(sec: number): string {
   if (hours <= 0) return `${mins} мин`;
   if (mins === 0) return `${hours} ч`;
   return `${hours} ч ${mins} мин`;
+}
+
+// ── Invalidation conditions из рекомендации Claude ─────────────────────────
+
+export const MANUAL_INVALIDATION_TIMEFRAMES = [
+  "1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d",
+] as const;
+
+export type ManualInvalidationType =
+  | "close_below"
+  | "close_above"
+  | "price_below"
+  | "price_above";
+
+function normalizeInvalidationType(v: unknown): ManualInvalidationType | null {
+  const raw = String(v ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (!raw) return null;
+  if (["close_below", "candle_close_below", "close_under", "below_close"].includes(raw)) return "close_below";
+  if (["close_above", "candle_close_above", "close_over", "above_close"].includes(raw)) return "close_above";
+  if (["price_below", "price_under", "market_price_below", "current_price_below", "below"].includes(raw)) return "price_below";
+  if (["price_above", "price_over", "market_price_above", "current_price_above", "above"].includes(raw)) return "price_above";
+  return null;
+}
+
+function normalizeInvalidationTimeframe(v: unknown): string | null {
+  const raw = String(v ?? "").trim().toLowerCase();
+  if (!raw) return null;
+  return (MANUAL_INVALIDATION_TIMEFRAMES as readonly string[]).includes(raw) ? raw : null;
+}
+
+function parseInvalidationPrice(v: unknown): number | null {
+  let n: number;
+  if (typeof v === "number") n = v;
+  else if (typeof v === "string") {
+    const cleaned = v.trim().replace(/[\s\u00a0$]/g, "").replace(",", ".");
+    if (!cleaned) return null;
+    n = Number(cleaned);
+  } else return null;
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function conditionKey(c: ManualInvalidationCondition): string {
+  return `${c.type}|${c.timeframe ?? ""}|${c.price}`;
+}
+
+function dedupeInvalidationConditions(list: ManualInvalidationCondition[]): ManualInvalidationCondition[] {
+  const seen = new Set<string>();
+  const out: ManualInvalidationCondition[] = [];
+  for (const c of list) {
+    const key = conditionKey(c);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(c);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+/**
+ * Нормализует структурированные условия отмены лимитного ордера из ответа
+ * Claude (`invalidation_conditions`). Принимает массив объектов или JSON-строку;
+ * некорректные/неполные элементы отбрасываются. Формат условия:
+ *   { type: "close_below"|"close_above"|"price_below"|"price_above",
+ *     timeframe: "15m"|null, price: 30.60 }
+ */
+export function normalizeManualInvalidationConditions(raw: unknown): ManualInvalidationCondition[] {
+  let value = raw;
+  if (typeof value === "string") {
+    const s = value.trim();
+    if (!s) return [];
+    try {
+      value = JSON.parse(s);
+    } catch {
+      return [];
+    }
+  }
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    value = [value];
+  }
+  if (!Array.isArray(value)) return [];
+  const out: ManualInvalidationCondition[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const type = normalizeInvalidationType(obj.type ?? obj.kind ?? obj.condition ?? obj.operator);
+    if (!type) continue;
+    const price = parseInvalidationPrice(obj.price ?? obj.level ?? obj.value);
+    if (price == null) continue;
+    if (type === "close_below" || type === "close_above") {
+      const timeframe = normalizeInvalidationTimeframe(obj.timeframe ?? obj.tf ?? obj.interval);
+      if (!timeframe) continue;
+      out.push({ type, timeframe, price });
+    } else {
+      out.push({ type, timeframe: null, price });
+    }
+  }
+  return dedupeInvalidationConditions(out);
+}
+
+/**
+ * Запасной разбор текстового `invalidation` (если Claude не вернул
+ * структурированные поля). Понимает формулировки вроде:
+ *   «закрытие 15m ниже 30.60»
+ *   «уход цены выше 31.20»
+ *   «close above 31.2 on 1h / price below 30.4»
+ * Таймфрейм обязателен только для условия закрытия свечи.
+ */
+export function parseManualInvalidationText(raw: string): ManualInvalidationCondition[] {
+  if (!raw) return [];
+  const text = raw
+    .toLowerCase()
+    .replace(/ё/g, "е")
+    .replace(/[–—−]/g, "-");
+  const tfAlt = MANUAL_INVALIDATION_TIMEFRAMES.join("|");
+  const num = "(\\d+(?:[.,]\\d+)?)";
+  const out: ManualInvalidationCondition[] = [];
+  const toPrice = (s: string) => parseInvalidationPrice(s.replace(",", "."));
+
+  const collect = (
+    re: RegExp,
+    type: ManualInvalidationType,
+    opts: { priceGroup: number; tfGroup?: number },
+  ) => {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      const price = toPrice(m[opts.priceGroup] ?? "");
+      if (price == null) continue;
+      if (type === "close_below" || type === "close_above") {
+        const tf = normalizeInvalidationTimeframe(m[opts.tfGroup ?? -1]);
+        if (!tf) continue;
+        out.push({ type, timeframe: tf, price });
+      } else {
+        out.push({ type, timeframe: null, price });
+      }
+      if (m[0].length === 0) re.lastIndex++;
+    }
+    return out;
+  };
+
+  const closeSubject = "(?:закрыти[еяйю]\\w*|закрыться|close[ds]?|candle\\s+close)";
+  const closeBetween = "(?:свечи|candle)?\\s*(?:на\\s+)?(?:(" + tfAlt + ")\\b)?[^.;,\\n]{0,25}?";
+  collect(
+    new RegExp(`${closeSubject}\\s*${closeBetween}(?:ниже|под|below|under)\\s*\\$?${num}`, "gi"),
+    "close_below",
+    { priceGroup: 2, tfGroup: 1 },
+  );
+  collect(
+    new RegExp(`${closeSubject}\\s*${closeBetween}(?:выше|над|above|over)\\s*\\$?${num}`, "gi"),
+    "close_above",
+    { priceGroup: 2, tfGroup: 1 },
+  );
+
+  // Price-условия требуют слов про цену, чтобы «закрытие 1h выше …» не
+  // превращалось в price_above.
+  const priceSubject = "(?:уход\\w*\\s+цен[ыа]|цен[аы]|price)";
+  collect(
+    new RegExp(`${priceSubject}\\s*(?:выше|над|above|over)\\s*\\$?${num}`, "gi"),
+    "price_above",
+    { priceGroup: 1 },
+  );
+  collect(
+    new RegExp(`${priceSubject}\\s*(?:ниже|под|below|under)\\s*\\$?${num}`, "gi"),
+    "price_below",
+    { priceGroup: 1 },
+  );
+
+  // Возможные дубли от перекрывающихся фраз (например, «цена выше …»)
+  // схлопываем; порядок сохраняем.
+  return dedupeInvalidationConditions(out);
+}
+
+function fmtConditionPrice(n: number): string {
+  if (Number.isInteger(n)) return String(n);
+  return String(Number(n.toFixed(8)));
+}
+
+export function formatManualInvalidationCondition(c: ManualInvalidationCondition): string {
+  const px = `$${fmtConditionPrice(c.price)}`;
+  switch (c.type) {
+    case "close_below": return `закрытие ${c.timeframe} ниже ${px}`;
+    case "close_above": return `закрытие ${c.timeframe} выше ${px}`;
+    case "price_below": return `цена ниже ${px}`;
+    case "price_above": return `цена выше ${px}`;
+  }
+}
+
+export function formatManualInvalidationConditions(list: ManualInvalidationCondition[]): string {
+  return list.map(formatManualInvalidationCondition).join(" или ");
 }

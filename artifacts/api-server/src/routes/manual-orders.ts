@@ -11,6 +11,7 @@ import {
   manualLimitTtlSec,
   MANUAL_TTL_MIN_SEC,
   MANUAL_TTL_MAX_SEC,
+  validateManualInvalidationConditions,
 } from "../lib/manualOrders";
 import { startBotProcess } from "./bots";
 import { logger } from "../lib/logger";
@@ -33,6 +34,15 @@ function serializeOrder(row: typeof manualOrdersTable.$inferSelect) {
   let result: unknown = null;
   if (row.result) {
     try { result = JSON.parse(row.result); } catch { result = row.result; }
+  }
+  let invalidationConditions: unknown = [];
+  if (row.invalidation_conditions) {
+    try {
+      const parsed = JSON.parse(row.invalidation_conditions);
+      if (Array.isArray(parsed)) invalidationConditions = parsed;
+    } catch {
+      invalidationConditions = [];
+    }
   }
   const override = row.ttl_sec != null && row.ttl_sec > 0 ? Number(row.ttl_sec) : null;
   const ttlSec = effectiveManualTtlSec(override, manualOrderTtlSec());
@@ -61,6 +71,10 @@ function serializeOrder(row: typeof manualOrdersTable.$inferSelect) {
     cancel_at: manualOrderCancelAt(row.created_at, override),
     limit_ttl_sec: limitTtlSec,
     limit_cancel_at: manualLimitCancelAt(row.claimed_at, override),
+    // Условия отмены от Claude: текст для отображения и структурированный
+    // список, который бот проверяет, пока лимит ждёт исполнения на бирже.
+    invalidation: row.invalidation ?? null,
+    invalidation_conditions: invalidationConditions,
   };
 }
 
@@ -109,6 +123,24 @@ router.post("/", async (req, res) => {
     const orderType = orderTypeRaw;
     let limitPrice: number | null = null;
     let ttlSec: number | null = null;
+    const invalidationRaw = b.invalidation;
+    let invalidation: string | null = null;
+    if (Array.isArray(invalidationRaw)) {
+      const joined = invalidationRaw.map((v: unknown) => String(v)).join("; ").trim();
+      invalidation = joined ? joined.slice(0, 1000) : null;
+    } else if (invalidationRaw !== undefined && invalidationRaw !== null) {
+      const s = String(invalidationRaw).trim();
+      invalidation = s ? s.slice(0, 1000) : null;
+    }
+    const invCondParsed = validateManualInvalidationConditions(
+      b.invalidation_conditions ?? b.invalidationConditions,
+    );
+    if (invCondParsed.error) {
+      return res.status(400).json({ ok: false, error: invCondParsed.error });
+    }
+    const invalidationConditions = invCondParsed.conditions.length
+      ? JSON.stringify(invCondParsed.conditions)
+      : null;
     if (orderType === "limit") {
       limitPrice = parseNum(b.limit_price ?? b.price);
       if (!Number.isFinite(limitPrice) || limitPrice <= 0) {
@@ -165,6 +197,8 @@ router.post("/", async (req, res) => {
         order_type: orderType,
         limit_price: limitPrice,
         ttl_sec: ttlSec,
+        invalidation,
+        invalidation_conditions: invalidationConditions,
         status: "pending",
         created_at: now,
       })
@@ -184,7 +218,10 @@ router.post("/", async (req, res) => {
       });
     }
     logger.info(
-      { orderId: row.id, symbol, side, volumeUsd, slPct, tpPct, orderType, limitPrice, ttlSec },
+      {
+        orderId: row.id, symbol, side, volumeUsd, slPct, tpPct, orderType, limitPrice, ttlSec,
+        invalidationConditions: invCondParsed.conditions,
+      },
       "[manual-orders] queued",
     );
     return res.status(201).json({ ok: true, order: serializeOrder(row) });

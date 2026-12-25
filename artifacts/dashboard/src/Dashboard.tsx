@@ -6,7 +6,7 @@ import ManualTradeDialog from "./ManualTradeDialog";
 import LivePanel from "./LivePanel";
 import OpsControl from "./OpsControl";
 import { fmtKyiv, fmtKyivTime } from "./lib/kyivTime";
-import { manualOrderCancelDeadline, manualOrderCancelPrice } from "./lib/manualOrders";
+import { formatManualInvalidationConditions, manualOrderCancelDeadline, manualOrderCancelPrice, normalizeManualInvalidationConditions } from "./lib/manualOrders";
 import { fetchBots, fetchTrades, fetchStats, fetchDrawdown, fetchOpenTradesCount, startBot, stopBot, killBot, deleteBot, syncBinance, runBacktest, clearTrades, refreshBots, stopAllBots, clearRecoveryChains, healthz, updateConfig, closeAllAndReset, internalMe, internalStatement, internalTopUp, registrationUsers, registrationStats, registrationSetStatus, registrationDeleteUser, registrationSettings, registrationSetGift, internalClientDetail, internalSetBalance, internalSaveKeys, internalDeleteKeys, fetchPositions, fetchIndicators, type PositionView, type ClientDetail, type RegisteredUser, type RegistrationStats, type MarketIndicator, scalePreview, scaleExecute, scaleReducePreview, scaleReduceExecute, type ScaleResult, fetchAutoMode, setAutoMode, type AutoModeState, type FleetMode, fetchManualOrders, cancelManualOrder, type ManualOrder } from "./hooks/useApi";
 import { Card, CardContent, CardHeader, CardTitle } from "./components/ui/card";
 import { Badge } from "./components/ui/badge";
@@ -243,6 +243,8 @@ function manualOrderCancelCell(o: ManualOrder): string {
   let s = `${cond} $${fmtPrice(cp)}`;
   const dl = manualOrderCancelDeadline(o);
   if (dl != null) s += ` · отмена ${fmtKyiv(dl)}`;
+  const conds = normalizeManualInvalidationConditions(o.invalidation_conditions);
+  if (conds.length > 0) s += ` · ${formatManualInvalidationConditions(conds)}`;
   return s;
 }
 

@@ -33,6 +33,12 @@ from market_data import (
     start_kline_polling,
     start_kline_websocket,
 )
+from manual_invalidation import (
+    describe_condition,
+    find_triggered_invalidation,
+    latest_closed_close,
+    normalize_invalidation_conditions,
+)
 from strategy import calculate_indicators, calculate_htf_indicators, get_all_signals, get_htf_trend_latest, Signal, _calc_atr_sl_tp
 from preset_config import get_preset_config
 from signal_handler import SignalHandler
@@ -5679,6 +5685,16 @@ async def _run_live_or_paper(
                                 limit_ttl_sec = ttl_val
                         except (TypeError, ValueError):
                             limit_ttl_sec = None
+                # Структурированные условия отмены лимита до исполнения от
+                # Claude (например, закрытие 15m ниже 30.60 / цена выше 31.20).
+                invalidation_conditions = normalize_invalidation_conditions(
+                    order.get("invalidation_conditions")
+                )
+                if invalidation_conditions:
+                    log.info(
+                        f"[MANUAL] order #{order_id} invalidation_conditions="
+                        f"{[describe_condition(c) for c in invalidation_conditions]}"
+                    )
 
                 # ARM-гейт (live): ручной вход тоже требует armed.
                 if os.getenv("REQUIRE_ARM", "false").lower() == "true" and not await _is_armed(cfg, log):
@@ -5744,6 +5760,11 @@ async def _run_live_or_paper(
                     except Exception as exc:
                         log.debug(f"[MANUAL] limit progress update failed: {exc}")
 
+                # Кэш последних закрытых свечей и лог сработавшего условия —
+                # на время ожидания конкретного лимита.
+                invalidation_closed_cache: Dict[str, tuple] = {}
+                invalidation_last_logged = {"reason": None}
+
                 async def _limit_cancel_check() -> bool:
                     if shutdown_event.is_set() or _stop_requested:
                         return True
@@ -5755,29 +5776,73 @@ async def _run_live_or_paper(
                             return True
                     except Exception as exc:
                         log.debug(f"[MANUAL] limit cancel check failed: {exc}")
+                    if order_type != "limit" or limit_price is None:
+                        return False
+                    cur_px = 0.0
+                    try:
+                        cur_px = await _latest_price()
+                    except Exception as exc:
+                        log.debug(f"[MANUAL] limit price fetch failed: {exc}")
                     # Авто-отмена по цене: для лимитного входа, если текущая
                     # рыночная цена достигла/пересекла границу SL/TP плана
                     # (LONG: цена упала до/ниже SL; SHORT: выросла до/выше TP),
                     # лимит не сработает по заданной цене — отменяем заявку.
-                    if order_type != "limit" or limit_price is None:
-                        return False
                     try:
-                        cur_px = await _latest_price()
-                        if not cur_px or cur_px <= 0:
-                            return False
                         lp = float(limit_price)
-                        if lp <= 0:
-                            return False
-                        if side == "LONG":
-                            sl_px = lp * (1.0 - sl_pct / 100.0)
-                            if cur_px <= sl_px:
-                                return True
-                        else:
-                            tp_px = lp * (1.0 - tp_pct / 100.0)
-                            if cur_px >= tp_px:
-                                return True
+                        if cur_px and cur_px > 0 and lp > 0:
+                            if side == "LONG":
+                                sl_px = lp * (1.0 - sl_pct / 100.0)
+                                if cur_px <= sl_px:
+                                    return True
+                            else:
+                                tp_px = lp * (1.0 - tp_pct / 100.0)
+                                if cur_px >= tp_px:
+                                    return True
                     except Exception as exc:
                         log.debug(f"[MANUAL] limit price check failed: {exc}")
+                    # Условия отмены от Claude (invalidation_conditions):
+                    # закрытие свечи на ТФ и/или текущая цена.
+                    if invalidation_conditions:
+                        async def _get_closed_close(tf: str) -> Optional[float]:
+                            now_mono = time.monotonic()
+                            cached = invalidation_closed_cache.get(tf)
+                            if cached is not None and (now_mono - cached[0]) < 5.0:
+                                return cached[1]
+                            try:
+                                df = await get_recent_klines(
+                                    client, cfg.symbol, tf, limit=2
+                                )
+                                val = latest_closed_close(df)
+                            except Exception as exc:
+                                log.debug(
+                                    f"[MANUAL] invalidation klines failed tf={tf}: {exc}"
+                                )
+                                return None
+                            if val is not None:
+                                invalidation_closed_cache[tf] = (now_mono, val)
+                            return val
+
+                        try:
+                            triggered = await find_triggered_invalidation(
+                                invalidation_conditions,
+                                current_price=(cur_px if cur_px and cur_px > 0 else None),
+                                get_closed_close=_get_closed_close,
+                                log=log,
+                            )
+                        except Exception as exc:
+                            log.debug(
+                                f"[MANUAL] invalidation check failed: {exc}"
+                            )
+                            triggered = None
+                        if triggered is not None:
+                            reason = describe_condition(triggered)
+                            if invalidation_last_logged["reason"] != reason:
+                                invalidation_last_logged["reason"] = reason
+                                log.info(
+                                    f"[MANUAL] limit order #{order_id} cancelled by "
+                                    f"invalidation: {reason}"
+                                )
+                            return True
                     return False
 
                 # Ещё одна свежая проверка прямо перед ордером: за время

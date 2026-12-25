@@ -189,7 +189,111 @@ export function startManualOrderSweep(): void {
   }
   const timer = setInterval(tick, sec * 1000);
   if (typeof (timer as { unref?: () => void }).unref === "function") {
-    (timer as { unref?: () => void }).unref();
+    (timer as { unref?: () => void }).unref?.();
   }
   sweepTimer = timer;
+}
+
+// ── Условия отмены лимита (invalidation) ───────────────────────────────────
+
+export const MANUAL_INVALIDATION_TIMEFRAMES = [
+  "1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d",
+] as const;
+
+export type ManualInvalidationType =
+  | "close_below"
+  | "close_above"
+  | "price_below"
+  | "price_above";
+
+export interface ManualInvalidationCondition {
+  type: ManualInvalidationType;
+  timeframe: string | null;
+  price: number;
+}
+
+function normalizeApiInvalidationType(v: unknown): ManualInvalidationType | null {
+  const raw = String(v ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (!raw) return null;
+  if (["close_below", "candle_close_below", "close_under", "below_close"].includes(raw)) return "close_below";
+  if (["close_above", "candle_close_above", "close_over", "above_close"].includes(raw)) return "close_above";
+  if (["price_below", "price_under", "market_price_below", "current_price_below", "below"].includes(raw)) return "price_below";
+  if (["price_above", "price_over", "market_price_above", "current_price_above", "above"].includes(raw)) return "price_above";
+  return null;
+}
+
+function parseApiInvalidationPrice(v: unknown): number | null {
+  let n: number;
+  if (typeof v === "number") n = v;
+  else if (typeof v === "string") {
+    const cleaned = v.trim().replace(/[\s\u00a0$]/g, "").replace(",", ".");
+    if (!cleaned) return null;
+    n = Number(cleaned);
+  } else return null;
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * Валидация `invalidation_conditions` из POST /api/manual-orders.
+ * Возвращает канонические условия для хранения в БД или текст ошибки 400.
+ */
+export function validateManualInvalidationConditions(raw: unknown): {
+  conditions: ManualInvalidationCondition[];
+  error?: string;
+} {
+  if (raw === undefined || raw === null || raw === "") return { conditions: [] };
+  let value = raw;
+  if (typeof value === "string") {
+    const s = value.trim();
+    if (!s) return { conditions: [] };
+    try {
+      value = JSON.parse(s);
+    } catch {
+      return { conditions: [], error: "invalidation_conditions must be a JSON array" };
+    }
+  }
+  if (!Array.isArray(value)) {
+    return { conditions: [], error: "invalidation_conditions must be an array" };
+  }
+  if (value.length > 8) {
+    return { conditions: [], error: "invalidation_conditions supports at most 8 conditions" };
+  }
+  const out: ManualInvalidationCondition[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < value.length; i++) {
+    const item = value[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return { conditions: [], error: `invalidation_conditions[${i}] must be an object` };
+    }
+    const obj = item as Record<string, unknown>;
+    const type = normalizeApiInvalidationType(obj.type ?? obj.kind ?? obj.condition ?? obj.operator);
+    if (!type) {
+      return {
+        conditions: [],
+        error: `invalidation_conditions[${i}].type must be close_below|close_above|price_below|price_above`,
+      };
+    }
+    const price = parseApiInvalidationPrice(obj.price ?? obj.level ?? obj.value);
+    if (price == null) {
+      return { conditions: [], error: `invalidation_conditions[${i}].price must be > 0` };
+    }
+    let timeframe: string | null = null;
+    if (type === "close_below" || type === "close_above") {
+      const tf = String(obj.timeframe ?? obj.tf ?? obj.interval ?? "").trim().toLowerCase();
+      if (!(MANUAL_INVALIDATION_TIMEFRAMES as readonly string[]).includes(tf)) {
+        return {
+          conditions: [],
+          error:
+            `invalidation_conditions[${i}].timeframe must be one of ` +
+            MANUAL_INVALIDATION_TIMEFRAMES.join("|"),
+        };
+      }
+      timeframe = tf;
+    }
+    const key = `${type}|${timeframe ?? ""}|${price}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ type, timeframe, price });
+  }
+  return { conditions: out };
 }

@@ -136,6 +136,20 @@ export type ManualOrderSide = "LONG" | "SHORT";
 export type ManualOrderType = "market" | "limit";
 export type ManualOrderStatus = "pending" | "claimed" | "done" | "failed" | "cancelled";
 
+export type ManualInvalidationType =
+  | "close_below"
+  | "close_above"
+  | "price_below"
+  | "price_above";
+
+/** Условие отмены лимитного ордера до исполнения (от Claude). */
+export interface ManualInvalidationCondition {
+  type: ManualInvalidationType;
+  /** Таймфрейм закрытия свечи для close_*; для price_* — null. */
+  timeframe: string | null;
+  price: number;
+}
+
 export interface ManualOrder {
   id: number;
   symbol: string;
@@ -158,6 +172,10 @@ export interface ManualOrder {
   cancel_at?: string | null;
   limit_ttl_sec?: number | null;
   limit_cancel_at?: string | null;
+  /** Текстовое условие отмены от Claude (для отображения). */
+  invalidation?: string | null;
+  /** Структурированные условия отмены, которые проверяет бот. */
+  invalidation_conditions?: ManualInvalidationCondition[] | null;
 }
 
 export interface CreateManualOrderPayload {
@@ -170,6 +188,8 @@ export interface CreateManualOrderPayload {
   limit_price?: number;
   /** Индивидуальный TTL отмены лимита (сек); не задан — глобальный env. */
   ttl_sec?: number;
+  invalidation?: string;
+  invalidation_conditions?: ManualInvalidationCondition[];
 }
 
 export async function createManualOrder(
