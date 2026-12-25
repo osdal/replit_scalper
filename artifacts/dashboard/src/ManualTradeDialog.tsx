@@ -32,6 +32,7 @@ import {
   type MarketTimeframe,
 } from "./hooks/useApi";
 import { fmtKyivShort } from "./lib/kyivTime";
+import { manualOrderCancelDeadline } from "./lib/manualOrders";
 
 const TIMEFRAMES: MarketTimeframe[] = ["5m", "15m", "1h", "4h", "1d"];
 const DEFAULT_SL_PCT = 0.5;
@@ -1236,7 +1237,6 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   })();
   // Заказ, переданный из списка (например, по клику в блоке «Ручные ордера»).
   const prefillOrder = initialOrder ?? null;
-  const placedAt = prefillOrder != null ? (prefillOrder.claimed_at ?? prefillOrder.created_at) : null;
   const dialogScrollRef = useRef<HTMLDivElement | null>(null);
   const scrollSaveTimerRef = useRef<number | null>(null);
   const latestScrollTopRef = useRef(0);
@@ -1258,6 +1258,21 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   const [cancelling, setCancelling] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [order, setOrder] = useState<ManualOrder | null>(null);
+  const [orderSubmitted, setOrderSubmitted] = useState(false);
+  // Показываемый заказ: созданный в этом диалоге важнее предзаполненного из
+  // списка — иначе после отправки нового ордера видны старые deadline/время.
+  // После отправки новый ордер «перекрывает» предзаполненный: когда он
+  // завершится и сбросится из формы, не возвращаемся к старому TTL.
+  const sourceOrder = order ?? (orderSubmitted ? null : prefillOrder);
+  const placedAt = sourceOrder != null ? (sourceOrder.claimed_at ?? sourceOrder.created_at) : null;
+  const sourceStatus = sourceOrder?.status ?? null;
+  const sourceFinished = sourceStatus === "done" || sourceStatus === "cancelled" || sourceStatus === "failed";
+  const sourceStatusLabel = sourceStatus === "pending" ? "Ожидание"
+    : sourceStatus === "claimed" ? "Выполняется"
+    : sourceStatus === "done" ? "Готово"
+    : sourceStatus === "failed" ? "Не выполнен"
+    : sourceStatus === "cancelled" ? "Отменён"
+    : null;
   const [activeTrade, setActiveTrade] = useState<OpenTradeRow | null>(null);
   const [botPosition, setBotPosition] = useState<BotPositionRow | null>(null);
   const [livePrice, setLivePrice] = useState<number | null>(null);
@@ -1513,33 +1528,32 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   const cancelPrice = orderType === "limit" && limitValid
     ? (side === "LONG" ? slPrice : tpPrice)
     : null;
-  // Время отмены по TTL: для предзаполненного заказа (или созданного
-  // лимитного) бот/api сообщает deadline (cancel_at / limit_cancel_at);
-  // берём самое раннее из них.
-  const cancelDeadline = useMemo(() => {
-    const src = prefillOrder ?? order;
-    if (!src) return null;
-    const cands: string[] = [];
-    if (src.cancel_at) cands.push(src.cancel_at);
-    if (src.limit_cancel_at) cands.push(src.limit_cancel_at);
-    if (cands.length === 0) return null;
-    cands.sort();
-    return cands[0] ?? null;
-  }, [prefillOrder, order]);
-  const cancelInfoText = useMemo(() => {
+  // Время отмены по TTL: для созданного/предзаполненного лимитного заказа
+  // бот/api сообщает deadline (cancel_at / limit_cancel_at), берём самое
+  // раннее из них.
+  const cancelDeadline = useMemo(
+    () => manualOrderCancelDeadline(sourceOrder),
+    [sourceOrder],
+  );
+  // Не useMemo: проверка «срок истёк» должна пересчитываться на каждом рендере.
+  const cancelInfoText = (() => {
     if (cancelPrice == null) return null;
     const cond = side === "LONG" ? "≤" : "≥";
     let text = `Отмена при цене ${cond} $${fmtPrice(cancelPrice)}`;
-    // Текущая цена уже достигла границу? (LONG: цена <= граница; SHORT: >=)
-    if (currentPrice != null) {
+    // Текущая цена уже достигла границы? (LONG: цена <= граница; SHORT: >=).
+    // Для завершённого ордера не пишем «отмена сработает» — это вводит в заблуждение.
+    if (currentPrice != null && !sourceFinished) {
       const crossed = side === "LONG" ? currentPrice <= cancelPrice : currentPrice >= cancelPrice;
       if (crossed) text += " — цена уже на границе, отмена сработает";
     }
     if (cancelDeadline != null) {
-      text += ` — отмена по времени: ${fmtKyivShort(cancelDeadline)}`;
+      text += sourceFinished
+        ? ` — TTL-срок: ${fmtKyivShort(cancelDeadline)}`
+        : ` — отмена по времени: ${fmtKyivShort(cancelDeadline)}`;
+      if (Date.parse(cancelDeadline) <= Date.now()) text += " (срок истёк)";
     }
     return text;
-  }, [cancelPrice, side, currentPrice, cancelDeadline]);
+  })();
 
   // Для графика при открытой позиции берём реальные уровни активной ноги из
   // trades: после reverse они меняются, и пунктирные линии должны сдвигаться
@@ -1864,6 +1878,7 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
           : {}),
       });
       setOrder(r.order);
+      setOrderSubmitted(true);
     } catch (e) {
       setSubmitError(friendlyError(e));
     } finally {
@@ -2502,8 +2517,12 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
                   <div className="rounded-md border border-orange-700/50 bg-orange-900/20 px-3 py-2 text-[11px] text-orange-100">
                     <div className="font-semibold">Цена отмены (если не исполнится):</div>
                     <div className="mt-0.5 font-mono">{cancelInfoText}</div>
-                    {placedAt != null && (
-                      <div className="mt-1 text-zinc-400">Поставлен: {fmtKyivShort(placedAt)}</div>
+                    {(sourceStatusLabel != null || placedAt != null) && (
+                      <div className="mt-1 text-zinc-400">
+                        {sourceStatusLabel != null ? `Ордер: ${sourceStatusLabel}` : ""}
+                        {sourceStatusLabel != null && placedAt != null ? " · " : ""}
+                        {placedAt != null ? `Поставлен: ${fmtKyivShort(placedAt)}` : ""}
+                      </div>
                     )}
                   </div>
                 )}

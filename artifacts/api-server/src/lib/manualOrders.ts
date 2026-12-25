@@ -124,7 +124,13 @@ export async function sweepManualOrders(): Promise<void> {
           processed_at: nowIso,
         })
         .where(eq(manualOrdersTable.id, row.id));
-    } else if (row.status === "claimed" && (row.order_type || "market") === "limit") {
+    } else if (
+      row.status === "claimed"
+      && (row.order_type || "market") === "limit"
+      && !row.cancel_requested
+    ) {
+      // Уже поднятый флаг не переписываем каждые 5 секунд — иначе лишние
+      // UPDATE'ы по всем старым claimed-лимитам на каждом тике sweep.
       await db
         .update(manualOrdersTable)
         .set({ cancel_requested: 1 })

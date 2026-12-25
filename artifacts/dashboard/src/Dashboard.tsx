@@ -6,6 +6,7 @@ import ManualTradeDialog from "./ManualTradeDialog";
 import LivePanel from "./LivePanel";
 import OpsControl from "./OpsControl";
 import { fmtKyiv, fmtKyivTime } from "./lib/kyivTime";
+import { manualOrderCancelDeadline, manualOrderCancelPrice } from "./lib/manualOrders";
 import { fetchBots, fetchTrades, fetchStats, fetchDrawdown, fetchOpenTradesCount, startBot, stopBot, killBot, deleteBot, syncBinance, runBacktest, clearTrades, refreshBots, stopAllBots, clearRecoveryChains, healthz, updateConfig, closeAllAndReset, internalMe, internalStatement, internalTopUp, registrationUsers, registrationStats, registrationSetStatus, registrationDeleteUser, registrationSettings, registrationSetGift, internalClientDetail, internalSetBalance, internalSaveKeys, internalDeleteKeys, fetchPositions, fetchIndicators, type PositionView, type ClientDetail, type RegisteredUser, type RegistrationStats, type MarketIndicator, scalePreview, scaleExecute, scaleReducePreview, scaleReduceExecute, type ScaleResult, fetchAutoMode, setAutoMode, type AutoModeState, type FleetMode, fetchManualOrders, cancelManualOrder, type ManualOrder } from "./hooks/useApi";
 import { Card, CardContent, CardHeader, CardTitle } from "./components/ui/card";
 import { Badge } from "./components/ui/badge";
@@ -228,28 +229,7 @@ function fmtPrice(n: number | null | undefined) {
   return n.toPrecision(6);
 }
 
-// ── Лимитные ручные ордера: граница отмены и время отмены по TTL ──────────
-
-// Граница отмены лимитного ордера (bot/_limit_cancel_check):
-// LONG: отмена, если рыночная цена <= L * (1 - sl_pct/100);
-// SHORT: отмена, если цена >= L * (1 - tp_pct/100).
-function manualOrderCancelPrice(o: ManualOrder): number | null {
-  if (o.order_type !== "limit" || o.limit_price == null) return null;
-  return o.side === "LONG"
-    ? o.limit_price * (1 - o.sl_pct / 100)
-    : o.limit_price * (1 - o.tp_pct / 100);
-}
-
-// Самое раннее время автоматической отмены (по TTL):
-// min(created_at + MANUAL_ORDER_TTL_SEC, claimed_at + MANUAL_LIMIT_TTL_SEC).
-function manualOrderCancelDeadline(o: ManualOrder): string | null {
-  const cands: string[] = [];
-  if (o.cancel_at) cands.push(o.cancel_at);
-  if (o.limit_cancel_at) cands.push(o.limit_cancel_at);
-  if (cands.length === 0) return null;
-  cands.sort();
-  return cands[0] ?? null;
-}
+// ── Лимитные ручные ордера: колонка «Отмена» ──────────────────────────────
 
 // Текст для колонки «Отмена» строки списка ручных ордеров.
 // Для открытых (pending/claimed) лимитных ордеров показываем условие
@@ -2488,7 +2468,7 @@ export default function Dashboard() {
             Лимитные ордера можно удалить здесь; они также удаляются автоматически (по цене или времени).
           </span>
         </div>
-        <div className="max-h-72 overflow-y-auto">
+        <div className="max-h-72 overflow-auto">
           <table className="w-full text-sm">
             <thead className="sticky top-0 bg-zinc-900">
               <tr>

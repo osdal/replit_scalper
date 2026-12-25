@@ -86,6 +86,9 @@ services:
       - BINANCE_TESTNET=true
       # Боты спавнятся внутри этого контейнера -> localhost:5000 = свой API.
       - DASHBOARD_API_URL=http://localhost:5000/api
+      # Авто-отмена ручных заявок и занятых лимитных входов по TTL (30 мин).
+      - MANUAL_ORDER_TTL_SEC=1800
+      - MANUAL_LIMIT_TTL_SEC=1800
       # Релей сигналов testnet -> live уходит на соседний контейнер.
       - SIGNAL_RELAY_URL=http://api-live:5000/api
       # Освобождение слота max_positions: позиция старше 6 ч (360 мин) больше не
@@ -210,6 +213,9 @@ services:
       - MAX_POSITIONS=30
       - MAX_POSITIONS_WITH_EXPIRED=70
       - DASHBOARD_API_URL=http://localhost:5001/api
+      # Авто-отмена ручных заявок и занятых лимитных входов по TTL (30 мин).
+      - MANUAL_ORDER_TTL_SEC=1800
+      - MANUAL_LIMIT_TTL_SEC=1800
       # Дневной риск (единая формула lib/dailyRisk.ts):
       #   база = баланс кошелька на начало дня по Киеву (фиксируется в
       #          data/daily_baseline.json, переживает рестарт);
