@@ -122,7 +122,7 @@ env `MANUAL_LIMIT_TTL_SEC` (секунды, по умолчанию `0` = вык
 
 Поддерживаемые провайдеры (все с бесплатными тарифами):
 - **Gemini** (`GEMINI_API_KEY` или `GOOGLE_API_KEY`, модель по умолчанию
-  `gemini-2.5-flash`);
+  `gemini-flash-lite-latest`);
 - **OpenRouter** (`OPENROUTER_API_KEY`, модель по умолчанию
   `google/gemma-3-27b-it:free`);
 - **Groq** (`GROQ_API_KEY`, модель по умолчанию

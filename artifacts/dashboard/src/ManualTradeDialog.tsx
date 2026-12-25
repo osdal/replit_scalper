@@ -59,7 +59,7 @@ const MANUAL_AI_API_KEY = "manual_trade_ai_api_v1";
 // Claude web). Модель можно изменить; ключ хранится только в localStorage
 // браузера и не попадает в репозиторий/логи.
 const AI_API_PROVIDER_INFO: Record<ManualAiProvider, { label: string; defaultModel: string }> = {
-  gemini: { label: "Gemini (Google AI Studio)", defaultModel: "gemini-2.5-flash" },
+  gemini: { label: "Gemini (Google AI Studio)", defaultModel: "gemini-flash-lite-latest" },
   openrouter: { label: "OpenRouter (free vision)", defaultModel: "google/gemma-3-27b-it:free" },
   groq: { label: "Groq (vision)", defaultModel: "meta-llama/llama-4-scout-17b-16e-instruct" },
 };

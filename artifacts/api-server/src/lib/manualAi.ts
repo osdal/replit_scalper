@@ -47,7 +47,7 @@ const GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions";
 
 export function manualAiDefaultModel(provider: ManualAiProvider): string {
   if (provider === "gemini") {
-    return (process.env.MANUAL_AI_GEMINI_MODEL || "gemini-2.5-flash").trim();
+    return (process.env.MANUAL_AI_GEMINI_MODEL || "gemini-flash-lite-latest").trim();
   }
   if (provider === "openrouter") {
     return (process.env.MANUAL_AI_OPENROUTER_MODEL || "google/gemma-3-27b-it:free").trim();
