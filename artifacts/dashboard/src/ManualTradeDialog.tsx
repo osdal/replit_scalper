@@ -724,34 +724,6 @@ function canShareAiBlob(blob: Blob | null): boolean {
   }
 }
 
-// Оценка, сколько свечей (и минут) нужно, чтобы текущая цена дошла до цели
-// (границы отмены лимитного ордера) при линейной интерполяции между
-// последними двумя свечами.
-function estimateCancelCountdown(
-  candles: MarketCandle[],
-  target: number,
-  side: ManualOrderSide,
-): { bars: number; minutes: number; already: boolean } | null {
-  if (candles.length < 2) return null;
-  const last = candles[candles.length - 1];
-  const prev = candles[candles.length - 2];
-  if (!last || !prev) return null;
-  const already = side === "LONG" ? last.close <= target : last.close >= target;
-  if (already) return { bars: 0, minutes: 0, already: true };
-  const slope = last.close - prev.close;
-  if (side === "LONG" ? slope >= 0 : slope <= 0) return null;
-  const bars = Math.max(1, Math.ceil(Math.abs(target - last.close) / Math.abs(slope)));
-  const barMs = Math.max(1, last.time - prev.time);
-  return { bars, minutes: Math.ceil((bars * barMs) / 60000), already: false };
-}
-
-function formatCountdownMinutes(min: number): string {
-  if (min < 60) return `${min} мин`;
-  const h = Math.floor(min / 60);
-  const m = min % 60;
-  return m > 0 ? `${h} ч ${m} мин` : `${h} ч`;
-}
-
 function CandleChart({
   candles,
   slPrice,
@@ -1541,24 +1513,33 @@ export default function ManualTradeDialog({ symbol, modeEnabled, onClose, onOpen
   const cancelPrice = orderType === "limit" && limitValid
     ? (side === "LONG" ? slPrice : tpPrice)
     : null;
-  // Оценка времени до достижения границы отмены по последним двум свечам.
-  const cancelEstimate = useMemo(() => {
-    if (cancelPrice == null || candles.length < 2) return null;
-    return estimateCancelCountdown(candles, cancelPrice, side);
-  }, [cancelPrice, candles, side]);
+  // Время отмены по TTL: для предзаполненного заказа (или созданного
+  // лимитного) бот/api сообщает deadline (cancel_at / limit_cancel_at);
+  // берём самое раннее из них.
+  const cancelDeadline = useMemo(() => {
+    const src = prefillOrder ?? order;
+    if (!src) return null;
+    const cands: string[] = [];
+    if (src.cancel_at) cands.push(src.cancel_at);
+    if (src.limit_cancel_at) cands.push(src.limit_cancel_at);
+    if (cands.length === 0) return null;
+    cands.sort();
+    return cands[0] ?? null;
+  }, [prefillOrder, order]);
   const cancelInfoText = useMemo(() => {
     if (cancelPrice == null) return null;
     const cond = side === "LONG" ? "≤" : "≥";
     let text = `Отмена при цене ${cond} $${fmtPrice(cancelPrice)}`;
-    if (cancelEstimate != null) {
-      if (cancelEstimate.already) text += " — цена уже на границе, отмена сработает";
-      else {
-        const barsWord = cancelEstimate.bars === 1 ? "свеча" : "свечи";
-        text += ` — ≈ ${cancelEstimate.bars} ${barsWord} (≈ ${formatCountdownMinutes(cancelEstimate.minutes)}) до достижения`;
-      }
+    // Текущая цена уже достигла границу? (LONG: цена <= граница; SHORT: >=)
+    if (currentPrice != null) {
+      const crossed = side === "LONG" ? currentPrice <= cancelPrice : currentPrice >= cancelPrice;
+      if (crossed) text += " — цена уже на границе, отмена сработает";
+    }
+    if (cancelDeadline != null) {
+      text += ` — отмена по времени: ${fmtKyivShort(cancelDeadline)}`;
     }
     return text;
-  }, [cancelPrice, cancelEstimate, side]);
+  }, [cancelPrice, side, currentPrice, cancelDeadline]);
 
   // Для графика при открытой позиции берём реальные уровни активной ноги из
   // trades: после reverse они меняются, и пунктирные линии должны сдвигаться

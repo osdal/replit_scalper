@@ -228,6 +228,44 @@ function fmtPrice(n: number | null | undefined) {
   return n.toPrecision(6);
 }
 
+// ── Лимитные ручные ордера: граница отмены и время отмены по TTL ──────────
+
+// Граница отмены лимитного ордера (bot/_limit_cancel_check):
+// LONG: отмена, если рыночная цена <= L * (1 - sl_pct/100);
+// SHORT: отмена, если цена >= L * (1 - tp_pct/100).
+function manualOrderCancelPrice(o: ManualOrder): number | null {
+  if (o.order_type !== "limit" || o.limit_price == null) return null;
+  return o.side === "LONG"
+    ? o.limit_price * (1 - o.sl_pct / 100)
+    : o.limit_price * (1 - o.tp_pct / 100);
+}
+
+// Самое раннее время автоматической отмены (по TTL):
+// min(created_at + MANUAL_ORDER_TTL_SEC, claimed_at + MANUAL_LIMIT_TTL_SEC).
+function manualOrderCancelDeadline(o: ManualOrder): string | null {
+  const cands: string[] = [];
+  if (o.cancel_at) cands.push(o.cancel_at);
+  if (o.limit_cancel_at) cands.push(o.limit_cancel_at);
+  if (cands.length === 0) return null;
+  cands.sort();
+  return cands[0] ?? null;
+}
+
+// Текст для колонки «Отмена» строки списка ручных ордеров.
+// Для открытых (pending/claimed) лимитных ордеров показываем условие
+// отмены по цене и время отмены по TTL (если TTL задан).
+function manualOrderCancelCell(o: ManualOrder): string {
+  if (o.order_type !== "limit") return "—";
+  const cp = manualOrderCancelPrice(o);
+  if (cp == null) return "—";
+  if (o.status !== "pending" && o.status !== "claimed") return "—";
+  const cond = o.side === "LONG" ? "≤" : "≥";
+  let s = `${cond} $${fmtPrice(cp)}`;
+  const dl = manualOrderCancelDeadline(o);
+  if (dl != null) s += ` · отмена ${fmtKyiv(dl)}`;
+  return s;
+}
+
 function fmtTime(iso: string | null) {
   return fmtKyiv(iso);
 }
@@ -2459,6 +2497,7 @@ export default function Dashboard() {
                 <th className="px-3 py-2 text-left text-xs text-zinc-500">Side</th>
                 <th className="px-3 py-2 text-left text-xs text-zinc-500">Тип</th>
                 <th className="px-3 py-2 text-right text-xs text-zinc-500">Лимит</th>
+                <th className="px-3 py-2 text-left text-xs text-zinc-500">Отмена</th>
                 <th className="px-3 py-2 text-left text-xs text-zinc-500">Статус</th>
                 <th className="px-3 py-2 text-left text-xs text-zinc-500">Примечание</th>
                 <th className="px-3 py-2 text-right text-xs text-zinc-500">Действие</th>
@@ -2477,6 +2516,7 @@ export default function Dashboard() {
                   <td className="px-3 py-2 text-xs text-zinc-300">{o.side}</td>
                   <td className="px-3 py-2 text-xs text-zinc-300">{o.order_type === "limit" ? "limit" : "market"}</td>
                   <td className="px-3 py-2 text-right font-mono text-xs text-zinc-300">{o.order_type === "limit" && o.limit_price != null ? fmt(o.limit_price) : "—"}</td>
+                  <td className="px-3 py-2 text-xs text-zinc-300">{manualOrderCancelCell(o)}</td>
                   <td className="px-3 py-2 text-xs text-zinc-300">
                     {o.status === "pending" ? "Ожидание" : o.status === "claimed" ? "Выполняется" : o.status === "done" ? "Готово" : o.status === "failed" ? "Не выполнен" : "Отменён"}
                   </td>
@@ -2495,7 +2535,7 @@ export default function Dashboard() {
                 </tr>
               ))}
               {manualOrders.length === 0 && (
-                <tr><td colSpan={8} className="px-3 py-4 text-center text-xs text-zinc-500">Ручные ордера нет</td></tr>
+                <tr><td colSpan={9} className="px-3 py-4 text-center text-xs text-zinc-500">Ручные ордера нет</td></tr>
               )}
             </tbody>
           </table>

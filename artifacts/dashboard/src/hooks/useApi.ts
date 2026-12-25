@@ -152,6 +152,12 @@ export interface ManualOrder {
   created_at: string;
   claimed_at?: string | null;
   processed_at?: string | null;
+  // Время автоматической отмены по TTL (env MANUAL_ORDER_TTL_SEC /
+  // MANUAL_LIMIT_TTL_SEC; 0/null — TTL выключен).
+  ttl_sec?: number | null;
+  cancel_at?: string | null;
+  limit_ttl_sec?: number | null;
+  limit_cancel_at?: string | null;
 }
 
 export interface CreateManualOrderPayload {

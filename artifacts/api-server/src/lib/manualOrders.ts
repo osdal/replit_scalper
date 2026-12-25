@@ -51,6 +51,54 @@ export async function cancelPendingManualOrders(note = "cancelled"): Promise<num
 }
 
 /**
+ * TTL ручных заявок (env MANUAL_ORDER_TTL_SEC — секунды; 0 или отсутствие
+ * — выключено). Один и тот же источник, что и в sweepManualOrders ниже.
+ */
+export function manualOrderTtlSec(): number {
+  try {
+    return Math.max(0, Number(process.env.MANUAL_ORDER_TTL_SEC ?? "0") || 0);
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Время автоматической отмены заявки по TTL: created_at + TTL
+ * (null, если TTL выключен или created_at неизвестен).
+ */
+export function manualOrderCancelAt(createdAtIso: string | null | undefined): string | null {
+  if (!createdAtIso) return null;
+  const ttl = manualOrderTtlSec();
+  if (ttl <= 0) return null;
+  const t = Date.parse(createdAtIso);
+  if (!Number.isFinite(t)) return null;
+  return new Date(t + ttl * 1000).toISOString();
+}
+
+/**
+ * TTL ожидания fill лимитного входа (env MANUAL_LIMIT_TTL_SEC — секунды;
+ * 0 или отсутствие — выключено). Занятый лимитный вход отменяется ботом
+ * через этот TTL от момента размещения ордера на бирже (claimed_at).
+ */
+export function manualLimitTtlSec(): number {
+  try {
+    return Math.max(0, Number(process.env.MANUAL_LIMIT_TTL_SEC ?? "0") || 0);
+  } catch {
+    return 0;
+  }
+}
+
+/** Время отмены занятого лимитного входа по этому TTL: claimed_at + TTL. */
+export function manualLimitCancelAt(claimedAtIso: string | null | undefined): string | null {
+  if (!claimedAtIso) return null;
+  const ttl = manualLimitTtlSec();
+  if (ttl <= 0) return null;
+  const t = Date.parse(claimedAtIso);
+  if (!Number.isFinite(t)) return null;
+  return new Date(t + ttl * 1000).toISOString();
+}
+
+/**
  * Авто-отмена по времени (env MANUAL_ORDER_TTL_SEC — секунды; 0 или отсутствие
  * — выключено). Простые заявки (status pending) со старым created_at
  * переводятся в cancelled. Лимитные заявки, уже занятые ботом (claimed),
@@ -59,12 +107,7 @@ export async function cancelPendingManualOrders(note = "cancelled"): Promise<num
  */
 export async function sweepManualOrders(): Promise<void> {
   await ensureManualOrdersTable();
-  let ttl = 0;
-  try {
-    ttl = Math.max(0, Number(process.env.MANUAL_ORDER_TTL_SEC ?? "0") || 0);
-  } catch {
-    ttl = 0;
-  }
+  const ttl = manualOrderTtlSec();
   if (!(ttl > 0)) return;
   const rows = await db.select().from(manualOrdersTable);
   const cutoff = Date.now() - ttl * 1000;

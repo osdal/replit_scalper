@@ -2,7 +2,13 @@ import { Router } from "express";
 import { db, botsTable, manualOrdersTable } from "@workspace/db";
 import { and, desc, eq } from "drizzle-orm";
 import { getAutoMode } from "../lib/autoMode";
-import { ensureManualOrdersTable } from "../lib/manualOrders";
+import {
+  ensureManualOrdersTable,
+  manualOrderCancelAt,
+  manualOrderTtlSec,
+  manualLimitCancelAt,
+  manualLimitTtlSec,
+} from "../lib/manualOrders";
 import { startBotProcess } from "./bots";
 import { logger } from "../lib/logger";
 
@@ -41,6 +47,12 @@ function serializeOrder(row: typeof manualOrdersTable.$inferSelect) {
     created_at: row.created_at,
     claimed_at: row.claimed_at,
     processed_at: row.processed_at,
+    // Время автоматической отмены: по TTL заявки (от created_at) и, для
+    // занятых лимитных входов, от claimed_at (ожидание fill на бирже).
+    ttl_sec: manualOrderTtlSec(),
+    cancel_at: manualOrderCancelAt(row.created_at),
+    limit_ttl_sec: manualLimitTtlSec(),
+    limit_cancel_at: manualLimitCancelAt(row.claimed_at),
   };
 }
 
