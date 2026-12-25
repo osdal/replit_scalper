@@ -2523,6 +2523,24 @@ class OrderManager:
                 _audit("entry_skip_exchange_position", symbol=self.cfg.symbol, qty=real_qty)
                 return None
 
+        # Пока не исполнился/не отменён manual limit entry order (лимитный
+        # ордер на бирже, но позиции ещё нет), новые автоматические входы по
+        # тому же символу запрещены. Иначе во время ожидания лимита открывается
+        # вторая нога параллельно (позиция ещё не появилась в трекере, поэтому
+        # гейт выше не сработал).
+        manual_limit_entry_id = getattr(self, "manual_limit_entry_id", None)
+        if manual_limit_entry_id is not None:
+            self.log.info(
+                f"[ENTRY] skip: manual limit entry order #{manual_limit_entry_id} "
+                f"pending on {self.cfg.symbol}"
+            )
+            _audit(
+                "entry_skip_manual_limit_pending",
+                symbol=self.cfg.symbol,
+                manual_limit_entry_id=manual_limit_entry_id,
+            )
+            return None
+
         # Effective SL distance actually used for the position: the ATR-based SL
         # from the signal when use_fixed_tp_sl=false, otherwise the fixed sl_pct.
         # Sizing uses this so qty * |entry - sl| matches the configured risk budget.

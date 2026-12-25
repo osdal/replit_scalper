@@ -5456,6 +5456,16 @@ async def _run_live_or_paper(
             if tracker.has_open_position():
                 log.info("[RELAY] position already open — signal skipped")
                 return False, "position_open"
+            # Пока не исполнился/не отменён pending manual limit entry order
+            # (лимитный ордер на бирже без позиции) — сигнал пропускаем, чтобы
+            # не открыть вторую ногу параллельно с ожидающимся лимитным входом.
+            pending_manual_limit_id = getattr(order_mgr, "manual_limit_entry_id", None)
+            if pending_manual_limit_id is not None:
+                log.info(
+                    f"[RELAY] manual limit entry order #{pending_manual_limit_id} "
+                    f"pending on {cfg.symbol} — signal skipped"
+                )
+                return False, "manual_limit_pending"
             # Global risk check: max_positions + loss streak pause. reserve=True —
             # атомарно занимаем слот (релей-входы тоже приходят пачкой по многим ботам).
             slot_reserved = False
