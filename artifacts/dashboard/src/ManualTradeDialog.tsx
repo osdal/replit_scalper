@@ -434,7 +434,7 @@ function extractAiCancelAfterSec(
   }
   const textKeys = [
     "cancel_after", "cancel_after_text", "cancel_time", "cancel_in",
-    "limit_cancel_after", "limit_ttl", "ttl", "cancel_condition",
+    "limit_cancel_after", "limit_ttl", "ttl",
   ];
   for (const k of textKeys) {
     const val = obj[k];
@@ -442,11 +442,21 @@ function extractAiCancelAfterSec(
     const v = parseManualCancelAfterText(val);
     if (v != null) return v;
   }
+  // Свободные условия отмены/обоснование разбираем только рядом со словами
+  // про отмену/ожидание/срок: иначе «закрытие 15m ниже 30.60» или «на 5m
+  // графике» превращались бы в TTL 15/5 минут.
+  const conditionKeys = ["cancel_condition", "invalidation_condition", "cancel_if"];
+  for (const k of conditionKeys) {
+    const val = obj[k];
+    if (typeof val !== "string") continue;
+    const v = parseManualCancelAfterHint(val);
+    if (v != null) return v;
+  }
   // Если Claude не заполнил отдельное поле, ищем время в тексте обоснования
   // или условия отмены (например, «если за 1-2 часа не исполнится»).
   for (const text of [invalidation, reason]) {
     if (!text) continue;
-    const v = parseManualCancelAfterText(text);
+    const v = parseManualCancelAfterHint(text);
     if (v != null) return v;
   }
   return parseManualCancelAfterHint(raw);
