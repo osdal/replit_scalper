@@ -92,7 +92,8 @@ await db.run(sql`CREATE TABLE IF NOT EXISTS bots (
   stop_requested INTEGER NOT NULL DEFAULT 0,
   stop_source TEXT,
   relay_only INTEGER NOT NULL DEFAULT 0,
-  chain_mode TEXT NOT NULL DEFAULT 'off'
+  chain_mode TEXT NOT NULL DEFAULT 'off',
+  max_chain_legs INTEGER NOT NULL DEFAULT 4
 )`);
 
 // Миграция: добавляем колонку llm_status, если её ещё нет (старые БД)
@@ -201,6 +202,7 @@ const botExtraCols: Array<[string, string]> = [
   ["max_position_notional_usd", "REAL NOT NULL DEFAULT 0"],
   ["max_position_pct_equity", "REAL NOT NULL DEFAULT 0"],
   ["chain_mode", "TEXT NOT NULL DEFAULT 'off'"],
+  ["max_chain_legs", "INTEGER NOT NULL DEFAULT 4"],
   ["user_id", "INTEGER"],
 ];
 for (const [col, ddl] of botExtraCols) {
