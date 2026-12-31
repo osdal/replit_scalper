@@ -2,8 +2,8 @@ import { Router } from "express";
 import { spawn } from "child_process";
 import fs from "fs";
 import path from "path";
-import { db, botsTable } from "@workspace/db";
-import { sql } from "drizzle-orm";
+import { db, botsTable, tradesTable } from "@workspace/db";
+import { and, eq, sql } from "drizzle-orm";
 import { BOT_DIR, BOT_ENV } from "../botPaths";
 import { binanceRequest, syncBinanceTime } from "../grid-orders-lib";
 import { getLiveAccount, getWalletBalanceUsd } from "../lib/account-balance";
@@ -224,6 +224,157 @@ router.post("/daily-loss/reset", async (_req, res) => {
   }
 });
 
+type CloseAllResult = {
+  symbol?: string;
+  closed?: boolean;
+  orderId?: number | string;
+};
+
+/** Достаёт JSON-результат close_all.py из stdout (до/после него могут быть логи). */
+function parseCloseAllResults(output: string): CloseAllResult[] {
+  const lines = output.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].startsWith("{")) continue;
+    try {
+      const parsed = JSON.parse(lines[i]);
+      if (Array.isArray(parsed?.results)) return parsed.results as CloseAllResult[];
+    } catch { /* ищем следующий JSON */ }
+  }
+  return [];
+}
+
+async function patchLocalTrade(id: number, data: Record<string, unknown>): Promise<void> {
+  const base = `http://127.0.0.1:${process.env.PORT || "5001"}/api`;
+  let lastErr: unknown = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetch(`${base}/trades/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(data),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (res.ok) return;
+      const text = await res.text().catch(() => "");
+      throw new Error(`PATCH /trades/${id} -> ${res.status} ${text.slice(0, 200)}`);
+    } catch (e) {
+      lastErr = e;
+      if (attempt < 3) await new Promise((r) => setTimeout(r, attempt * 300));
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
+
+/**
+ * После close_all.py финализирует открытые строки trades по фактическим
+ * закрывающим филлам. Боты к этому моменту уже остановлены, поэтому PATCH
+ * в БД сделать некому — делаем это здесь, по orderId из результата close_all.
+ * Суммы берём из userTrades: pnl = Σ realizedPnl − Σ commission (USDT).
+ */
+async function finalizeOpenTradesAfterFlatten(output: string): Promise<void> {
+  const results = parseCloseAllResults(output);
+  const orderIdsBySymbol = new Map<string, Set<string>>();
+  for (const r of results) {
+    if (!r?.closed || r.orderId == null || !r.symbol) continue;
+    const symbol = String(r.symbol).toUpperCase();
+    if (!orderIdsBySymbol.has(symbol)) orderIdsBySymbol.set(symbol, new Set());
+    orderIdsBySymbol.get(symbol)!.add(String(r.orderId));
+  }
+  for (const [symbol, orderIds] of orderIdsBySymbol) {
+    try {
+      const fills: any[] = [];
+      for (const orderId of orderIds) {
+        const raw = await binanceRequest("GET", "/fapi/v1/userTrades", {
+          symbol,
+          orderId: Number(orderId),
+          limit: 1000,
+        });
+        if (Array.isArray(raw)) fills.push(...raw);
+      }
+      if (fills.length === 0) {
+        console.warn(`[live] close-all finalize ${symbol}: no userTrades for orders ${[...orderIds].join(",")}`);
+        continue;
+      }
+      let closeQty = 0;
+      let closeNotional = 0;
+      let commission = 0;
+      let realized = 0;
+      let lastFillMs = 0;
+      let closeSide = "";
+      for (const f of fills) {
+        const q = Number(f?.qty) || 0;
+        const p = Number(f?.price) || 0;
+        if (q <= 0 || p <= 0) continue;
+        closeQty += q;
+        closeNotional += q * p;
+        if (String(f?.commissionAsset || "").toUpperCase() === "USDT") {
+          commission += Number(f?.commission) || 0;
+        }
+        realized += Number(f?.realizedPnl) || 0;
+        lastFillMs = Math.max(lastFillMs, Number(f?.time) || 0);
+        if (!closeSide && f?.side) closeSide = String(f.side).toUpperCase();
+      }
+      if (closeQty <= 0) {
+        console.warn(`[live] close-all finalize ${symbol}: zero fill qty`);
+        continue;
+      }
+      const exitPrice = closeNotional / closeQty;
+      const netPnl = Math.round((realized - commission) * 1e8) / 1e8;
+      const exitTime = lastFillMs > 0
+        ? new Date(lastFillMs).toISOString()
+        : new Date().toISOString();
+      const expectedDir = closeSide === "SELL" ? "LONG" : closeSide === "BUY" ? "SHORT" : "";
+      const openTrades = await db
+        .select()
+        .from(tradesTable)
+        .where(and(eq(tradesTable.is_open, true), eq(tradesTable.symbol, symbol)));
+      if (openTrades.length === 0) continue;
+      // Активная строка — та, чьё направление и qty ближе всего к закрытому
+      // объёму; при равенстве — более новая. Остальные (осиротевшие дубли)
+      // закрываем нейтрально, чтобы не приписать им чужой PnL.
+      const sorted = [...openTrades].sort((a, b) => {
+        const dirA = expectedDir && String(a.direction).toUpperCase() === expectedDir ? 0 : 1;
+        const dirB = expectedDir && String(b.direction).toUpperCase() === expectedDir ? 0 : 1;
+        if (dirA !== dirB) return dirA - dirB;
+        const dA = Math.abs(Number(a.qty || 0) - closeQty);
+        const dB = Math.abs(Number(b.qty || 0) - closeQty);
+        if (Math.abs(dA - dB) > 1e-9) return dA - dB;
+        return Number(b.id) - Number(a.id);
+      });
+      const primary = sorted[0];
+      await patchLocalTrade(Number(primary.id), {
+        exit_price: exitPrice,
+        pnl: netPnl,
+        commission,
+        exit_reason: "close_all",
+        exit_time: exitTime,
+        is_open: false,
+        status: "closed",
+      });
+      console.log(
+        `[live] close-all finalized trade #${primary.id} ${symbol}: ` +
+        `exit=${exitPrice} qty=${closeQty} pnl=${netPnl} commission=${commission}`,
+      );
+      for (const extra of sorted.slice(1)) {
+        await patchLocalTrade(Number(extra.id), {
+          exit_reason: "stale_close",
+          exit_time: new Date().toISOString(),
+          is_open: false,
+          status: "closed",
+          pnl: 0,
+        });
+        console.warn(
+          `[live] close-all closed extra stale trade #${extra.id} ${symbol} with neutral pnl`,
+        );
+      }
+    } catch (e) {
+      // Ошибка финализации не отменяет факт закрытия на бирже; логируем,
+      // чтобы было видно, какую строку надо добить вручную/реконсилятором.
+      console.error(`[live] close-all finalize ${symbol} failed:`, String(e));
+    }
+  }
+}
+
 /** Остановить всех ботов и закрыть все позиции по рынку (kill-switch/flatten). */
 async function flattenAll(): Promise<{ ok: boolean; output: string }> {
   try {
@@ -233,7 +384,16 @@ async function flattenAll(): Promise<{ ok: boolean; output: string }> {
     let out = "";
     let settled = false;
     const done = (ok: boolean) => {
-      if (!settled) { settled = true; resolve({ ok, output: out }); }
+      if (!settled) {
+        settled = true;
+        if (ok) {
+          void finalizeOpenTradesAfterFlatten(out)
+            .catch((e) => console.error("[live] close-all finalize failed:", String(e)))
+            .finally(() => resolve({ ok, output: out }));
+        } else {
+          resolve({ ok, output: out });
+        }
+      }
     };
     const proc = spawn("python", ["close_all.py"], {
       cwd: BOT_DIR,

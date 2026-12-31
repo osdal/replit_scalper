@@ -641,12 +641,14 @@ export async function startBotProcess(symbol: string): Promise<StartBotResult> {
  *
  * source различает, кто инициировал остановку:
  *  - "manual" — оператор; авто-режим больше НИКОГДА не поднимает этого бота;
- *  - "auto_rating" — авто-режим (рейтинг <95/пропал); бот снова стартует, когда
- *    рейтинг вернётся в 95–100.
+ *  - "auto_rating" — старая версия авто-режима (рейтинг 95–100), оставлена для
+ *    совместимости уже записанных значений;
+ *  - "auto_trend" — авто-режим по trend-снимку; такой бот снова стартует,
+ *    когда тренд вернётся в разрешённое правило.
  */
 export async function requestSoftStop(
   symbol: string,
-  source: "manual" | "auto_rating" = "manual",
+  source: "manual" | "auto_rating" | "auto_trend" = "manual",
 ): Promise<{ ok: boolean; message: string; pid: number | null }> {
   const upper = String(symbol ?? "").trim().toUpperCase();
   const [bot] = await db.select().from(botsTable).where(eq(botsTable.symbol, upper));

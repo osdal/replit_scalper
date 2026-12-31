@@ -299,6 +299,68 @@ export async function fetchIndicators(
   return apiFetch(`${API}/indicators?${qs.toString()}`, { timeoutMs: ACTION_TIMEOUT_MS });
 }
 
+/**
+ * Trend-модуль (services/trend): внутридневной тренд 4h + ранние 1h/15m и
+ * вероятность разворота. API читает готовый снимок trend_<env>.json.
+ */
+export interface TrendDecision {
+  symbol: string;
+  time: string;
+  trend: string;
+  trend_score: number;
+  trend_strength: number;
+  reversal_probability: number;
+  reversal_direction: string;
+  preliminary: boolean;
+  signals: string[];
+  recommendation: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface TrendSymbolView extends TrendDecision {
+  early?: TrendDecision | null;
+}
+
+export interface TrendAutoModeConfig {
+  start_score: number;
+  start_min_strength: number;
+  start_max_reversal: number;
+  stop_score: number;
+  stop_max_reversal: number;
+  allowed_trends: string[];
+  allowed_recommendations: string[];
+}
+
+export interface TrendResponse {
+  env: string;
+  available: boolean;
+  usable: boolean;
+  stale: boolean;
+  age_sec: number | null;
+  max_age_sec: number;
+  status: string | null;
+  error: string | null;
+  unavailable_reason: string | null;
+  updated_at: string | null;
+  started_at: string | null;
+  preliminary_mode?: string;
+  timeframes?: { main?: string; early?: string[]; recompute?: string };
+  universe: string[];
+  universe_source?: string | null;
+  universe_error?: string | null;
+  warming_symbols: string[];
+  errors: Record<string, Record<string, string>>;
+  global_errors: Record<string, string>;
+  auto_mode: TrendAutoModeConfig;
+  config?: Record<string, unknown>;
+  stats?: Record<string, unknown>;
+  symbols: Record<string, TrendSymbolView>;
+}
+
+export async function fetchTrend(): Promise<TrendResponse> {
+  return apiFetch(`${API}/trend`);
+}
+
 export async function fetchTrades(symbol?: string, limit = 50) {
   // Собираем query через URLSearchParams, а не через `new URL(...)`: API теперь
   // относительный ("/api"), а `new URL` без базового URL бросает TypeError.
@@ -872,9 +934,12 @@ export function scaleExecute(symbol: string, addUsdt: number): Promise<ScaleResu
 }
 
 export function scaleReducePreview(symbol: string, reduceUsdt: number): Promise<ScaleResult> {
-  return scaleRequest("reduce_preview", symbol, 0, reduceUsdt);
+  // /scale-api принимает только /preview и /execute; action=reduce_preview
+  // сервис выбирает сам по полю reduce_usdt. Отдельных путей нет.
+  return scaleRequest("preview", symbol, 0, reduceUsdt);
 }
 
 export function scaleReduceExecute(symbol: string, reduceUsdt: number): Promise<ScaleResult> {
-  return scaleRequest("reduce_execute", symbol, 0, reduceUsdt);
+  // Аналогично: /execute + reduce_usdt → action=reduce_execute на стороне бота.
+  return scaleRequest("execute", symbol, 0, reduceUsdt);
 }

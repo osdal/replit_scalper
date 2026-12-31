@@ -3147,34 +3147,49 @@ PnL цикла против реф-депозита). Все остальные 
 
 ## 30. Глобальный режим «Ручной / Авто» (11.12.2026)
 
+> **Актуально с 21.12.2026.** Источник решений авто-режима — снимок
+> trend-модуля (`services/trend`, раздел 33): внутридневной тренд 4h и
+> вероятность разворота. Старый рейтинг 95–100 больше не используется, а
+> `stop_source="auto_rating"` остаётся только для совместимости уже
+> записанных значений. Ниже — описание переключателя и актуальные правила;
+> история рейтингового механизма — в разделе 27.2.
+
 Вверху дашборда появился большой переключатель **Ручной / Авто**. У LIVE и
 TESTNET он свой: это разные API-контейнеры, разные БД и разные файлы состояния,
 поэтому переключатель в одном окружении не влияет на другое.
 
 **Ручной (по умолчанию).** Всё как раньше: боты запускаются и останавливаются
-только кнопками в дашборде. Никакой автоматики.
+только кнопками в дашборде. Никакой автоматики. Trend-модуль в ручном режиме
+только показывает данные на вкладке «Тренд».
 
 **Авто.** Оркестратор работает на сервере (не в браузере) и раз в минуту
-сверяет рейтинг 4h-рекомендаций (раздел 27.2) с флотом:
+сверяет снимок trend-модуля (`data/trend_<env>.json`, основной блок по
+закрытым 4h-свечам; `early`/`preliminary=true` в авто-решениях не участвует)
+с флотом:
 
-- бот получает **рейтинг 95–100** и может торговать (`armed=1`, не `relay_only`)
-  → он запускается автоматически;
-- работающий бот с рейтингом **ниже 95** или **без рейтинга** (ошибка/нет
-  данных) → мягкая остановка: новые входы запрещены, текущая позиция
+- бот запускается, если `recommendation` = `TREND_LONG`/`TREND_SHORT`,
+  `trend` = `STRONG_UP`/`STRONG_DOWN` (направления согласованы),
+  `|trend_score| >= 50`, `trend_strength >= 40`, `reversal_probability < 60`
+  (пороги и списки — `services/trend/config.json → auto_mode`);
+- работающий бот мягко останавливается (`stop_source="auto_trend"`), если
+  `trend=FLAT`, `recommendation=NO_TRADE`/`WATCH_REVERSAL`, `|trend_score| < 20`
+  или `reversal_probability >= 60`: новые входы запрещены, текущая позиция
   доводится до флэта по своей логике (TP/SL/reverse), затем процесс выходит;
-- когда рейтинг возвращается в 95–100, мягко остановленный бот снова
-  запускается автоматически;
+- когда тренд возвращается в разрешённое правило, мягко остановленный бот
+  снова запускается автоматически;
 - мягкая остановка ждёт флэта сколько угодно — позиция силой не закрывается.
 
-Рейтинг теперь измеряет **движение за последние 12 часов** (раздел 27.2).
-Поэтому после остановки движения бот мягко останавливается в течение
-нескольких часов, а не через 1–2 дня, как было с наклоном EMA20 за 40 ч.
+**Недоступный/устаревший снимок.** Если файла нет, `status != "ok"` или
+`updated_at` старше `snapshot_max_age_sec` (1800 с), новые старты и мягкие
+остановки не выполняются. Восстановление ботов с открытыми позициями при этом
+сохраняется, чтобы позиции не остались без управления.
 
 **Ручная остановка — приоритет.** Кнопки Stop/Kill и Stop all помечают бота
 `stop_source="manual"`. Авто-режим таких ботов не поднимает никогда (даже если
-рейтинг стал 100), пока оператор сам не нажмёт Start. Остановка по рейтингу
-помечается `stop_source="auto_rating"` — только её авто-режим может отменить
-своим запуском. Переключение Ручной/Авто флаг ручной остановки не снимает.
+тренд стал сильным), пока оператор сам не нажмёт Start. Остановка автоматикой
+помечается `stop_source="auto_trend"` (старое значение `auto_rating` тоже
+распознаётся) — только её авто-режим может отменить своим запуском.
+Переключение Ручной/Авто флаг ручной остановки не снимает.
 
 **Ограничения и безопасность.**
 - Live-авто не поднимает ботов, пока взведён дневной kill-switch
@@ -3182,23 +3197,28 @@ TESTNET он свой: это разные API-контейнеры, разны�
 - За один проход запускается не больше 3 ботов (настраивается
   `AUTO_MODE_MAX_STARTS_PER_TICK`), между запусками пауза 10 с
   (`AUTO_MODE_START_DELAY_MS`), чтобы не устраивать всплеск REST-веса Binance.
-- Рейтинг считается по закрытым 4h-свечам (окно 3 бара = 12 ч): внутри
-  одной свечи он не прыгает.
+  Первыми восстанавливаются боты с открытыми позициями.
+- Основной блок считается только по закрытым 4h-свечам: внутри одной свечи
+  решение не прыгает (меняется только `early` для отображения).
 - Запускаются только tradable-боты; вручную остановленные, `relay_only` и
   `armed=0` не трогаются.
 
 **Где хранится.** `data/auto_mode_live.json` и `data/auto_mode_testnet.json`
 (в контейнере — `/app/data/...`). Если файла нет или он битый, режим считается
-ручным — безопасный дефолт.
+ручным — безопасный дефолт. Источник решений — `data/trend_live.json` /
+`data/trend_testnet.json` (пишет отдельный trend-сервис).
 
 **API и код.**
 - `GET /api/mode` — текущий режим, время последней проверки и что она сделала.
 - `POST /api/mode {"mode":"auto"|"manual"}` — переключение; при включении авто
   первый проход запускается сразу, не дожидаясь минутного таймера.
-- Оркестратор: `artifacts/api-server/src/lib/autoMode.ts`; роут:
-  `artifacts/api-server/src/routes/mode.ts`; тик раз в 60 с —
+- `GET /api/trend` — снимок trend-модуля, свежесть и причины недоступности.
+- Оркестратор: `artifacts/api-server/src/lib/autoMode.ts` и правила чтения
+  снимка `artifacts/api-server/src/lib/trendDecision.ts`; роуты:
+  `artifacts/api-server/src/routes/mode.ts`, `routes/trend.ts`; тик раз в 60 с —
   `artifacts/api-server/src/index.ts`.
-- Переключатель: `artifacts/dashboard/src/Dashboard.tsx`; запросы —
+- Переключатель и вкладка «Тренд»: `artifacts/dashboard/src/Dashboard.tsx`,
+  `artifacts/dashboard/src/TrendTab.tsx`; запросы —
   `artifacts/dashboard/src/hooks/useApi.ts`.
 - Колонка `bots.stop_source` добавляется автоматической миграцией при старте API.
 
@@ -3206,13 +3226,14 @@ TESTNET он свой: это разные API-контейнеры, разны�
 
 ```bash
 curl -s http://127.0.0.1:5001/api/mode
+curl -s http://127.0.0.1:5001/api/trend | head -c 600
 curl -s -X POST -H 'Content-Type: application/json' \
   -d '{"mode":"manual"}' http://127.0.0.1:5001/api/mode
 ```
 
 `last_tick_at` обновляется раз в минуту, `last_action` показывает, что сделал
-последний проход: `no changes`, `start SYMBOL (score=96)`,
-`stop SYMBOL (score=41)`.
+последний проход: `no changes`, `start BTCUSDT (TREND_LONG LONG trend=STRONG_UP ...)`
+или `no changes (trend snapshot unusable: ...)`.
 
 
 ---
@@ -3298,3 +3319,104 @@ backstop открывать следующую ногу цепочки, но п�
 после backstop (live/paper), лимит глубины, cum-loss cap, отказ сайзинга,
 reconciler-обёртка (закрытие ноги + продолжение, лимит глубины, ошибка открытия).
 Полный прогон: 344 passed, 3 известных падения в `test_dust_offset.py`.
+
+---
+
+## 33. Trend-модуль: внутридневной тренд и вероятность разворота (21.12.2026)
+
+Отдельный **read-only** сервис `services/trend/` (подробности —
+`services/trend/README.md`). Считает внутридневной тренд и вероятность
+разворота по символам из таблицы `bots` и пишет атомарный снимок
+`data/trend_<env>.json`; JSONL решений — `logs/trend_decisions_<env>.jsonl`.
+Ничего не торгует и не меняет БД/позиции/ботов.
+
+**Выход по каждому символу** (внутри `symbols` снимка):
+`symbol, time, trend, trend_score (-100..100), trend_strength (0..100),
+reversal_probability (0..100), reversal_direction, preliminary, signals[],
+recommendation, meta` и вложенный `early`.
+
+- **Основной блок** — только закрытые 4h-свечи (`preliminary=false`):
+  `trend` = `STRONG_UP`/`WEAK_UP`/`STRONG_DOWN`/`WEAK_DOWN`/`FLAT`,
+  `recommendation` = `TREND_LONG`/`TREND_SHORT`/`WATCH_REVERSAL`/`NO_TRADE`.
+- **Ранний блок `early`** — незакрытая 4h с подтверждением 1h/15m
+  (`preliminary=true`); используется только для отображения, авто-режим его
+  не использует.
+- Все веса и пороги — в `services/trend/config.json`
+  (`weights.trend` в сумме 100: EMA stack 20, slope 10, структура 15,
+  VWAP 10, ADX 25, OI 8, CVD 7, объём 5; `weights.reversal` — сумма признаков
+  разворота; `thresholds`, `auto_mode`).
+
+**Данные.** Только публичные Binance USDⓈ-M Futures, текущие (без истории в
+БД/бэктеста): REST klines 300 на старте для 4h/1h/15m, WS combined streams
+`<symbol>@kline_4h|1h|15m` с реконнектом и REST-ресинком после подключения;
+`/futures/data/openInterestHist`, `globalLongShortAccountRatio`,
+`topLongShortAccountRatio`, `takerlongshortRatio` (`period=1h`/`4h`,
+`limit=30`), `/fapi/v1/premiumIndex`, `/fapi/v1/fundingRate?limit=30`.
+Дневные VWAP и CVD — с 00:00 UTC (CVD по taker buy volume).
+
+**Вселенная.** `SELECT DISTINCT symbol FROM bots` из SQLite в режиме
+read-only (`data/bot_live.db` / `data/bot.db`). Опрос раз в 60 с: новые
+строки в `bots` подхватываются без рестарта (символ прогревается и попадает
+в снимок), удалённые — убираются. Ошибка чтения БД или пустая вселенная не
+завершают сервис — причина попадает в снимок (`universe_error`/`errors`/
+`global_errors`).
+
+**Авто-режим** (см. раздел 30) читает этот же снимок через
+`artifacts/api-server/src/lib/trendDecision.ts`:
+- старт: `recommendation` `TREND_LONG`/`TREND_SHORT` + `trend`
+  `STRONG_UP`/`STRONG_DOWN`, направления согласованы, `|trend_score| >= 50`,
+  `trend_strength >= 40`, `reversal_probability < 60` (пороги из
+  `config.json → auto_mode`, дублируются в снимок);
+- мягкий стоп (`stop_source="auto_trend"`): `FLAT`/`NO_TRADE`/
+  `WATCH_REVERSAL`, `|trend_score| < 20` или `reversal_probability >= 60`;
+- нет снимка / он устарел (старше `snapshot_max_age_sec=1800` c) / `status !=
+  "ok"` / чужой `env` → старты и стопы пропускаются, восстановление ботов с
+  открытыми позициями сохраняется;
+- ручная остановка (`stop_source="manual"`) приоритетна; лимит 3 старта/тик и
+  пауза 10 с сохранены.
+
+**Лимиты Binance.** Запросы идут через общий с ботами `AccountGate`
+(`bot/binance_gate.py`, файлы `bot/data/binance_gate_<env>.json.*`) и
+собственный лимитер: `max_weight_per_min=600`, `hard_weight_limit=1500`,
+concurrency 4, stagger 0.05 с, до 3 повторов; `-1003/429/418` — ожидание
+снятия бана без долбёжки (бан пишется в общий gate), `-4400` — локальный
+backoff. Без API-ключей.
+
+**API и дашборд.**
+- `GET /api/trend` — снимок плюс `available`, `usable`, `stale`, `age_sec`,
+  `max_age_sec`, `unavailable_reason`, `auto_mode`.
+- Вкладка дашборда **«Тренд»** (`artifacts/dashboard/src/TrendTab.tsx`) —
+  только отображение (статус/свежесть/ошибки/warming, сводка, фильтры,
+  сортировки, preview авто-старт/стоп, таблица с `signals`, `meta`, `early`).
+- В ручном режиме модуль ничего не запускает/не останавливает.
+
+**Запуск.** Отдельный `docker-compose.trend.yml` (образ
+`replit_scalper-api`, сервисы `trend-live` и `trend-testnet`, healthcheck по
+свежести/`status=ok`/`env`; не входит в основной compose и не затрагивает
+`api-*`/`dashboard-*`):
+
+```bash
+sudo docker compose -f docker-compose.trend.yml up -d trend-live
+sudo docker compose -f docker-compose.trend.yml logs -f trend-live
+sudo docker compose -f docker-compose.trend.yml down
+```
+
+Разовый smoke без WS: `docker compose -f docker-compose.trend.yml run --rm
+trend-live python3 -m services.trend.app --once --symbols BTCUSDT,ETHUSDT`
+(для изолированной проверки переопределить `TREND_SNAPSHOT_PATH`/
+`TREND_DECISIONS_LOG`/`TREND_LOCK_PATH`/`TREND_GATE_PATH`/`TREND_LOG_DIR`).
+
+**Тесты.**
+- `python3 -m unittest services.trend.tests.test_trend -v` — 20 тестов ядра и
+  сервиса (без сети).
+- `artifacts/api-server/test/trendDecision.test.ts` — 12 тестов чтения
+  снимка и правил авто-режима (запуск через `tsx --test` в контейнере
+  `replit_scalper-api`).
+
+**Проверено 21.12.2026.** Smoke `--once` по 66 символам live: 66/66 ready,
+793 REST-запроса, 0 ошибок, ~80 с; снимок `status=ok` (31 `WEAK_DOWN`,
+11 `STRONG_DOWN`, 4 `WEAK_UP`, 2 `STRONG_UP`, 18 `FLAT`). Контейнерный
+preflight `python3 -m services.trend.app --once --symbols BTCUSDT,ETHUSDT`,
+healthcheck на свежем/устаревшем/чужом снимке, `GET /api/trend` на реальном
+снимке (66 символов, `usable=true`, правила старта/стопа считаются) и
+production-сборка дашборда (`vite build`) прошли.

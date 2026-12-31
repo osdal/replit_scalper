@@ -514,14 +514,16 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
   };
 
   const applyGlobalLimits = async () => {
-    const maxPos = Number(globalMaxPos);
-    const maxPosWithExpired = Number(globalMaxPosWithExpired);
-    const positionLoss = Number(globalPositionLossPct);
-    if (!Number.isFinite(maxPos) || maxPos < 0 || maxPos > 50) {
-      setError("Max поз.: 0–50"); return;
+    // Мобильные клавиатуры могут прислать десятичную запятую.
+    const parseNum = (s: string) => Number(s.trim().replace(",", "."));
+    const maxPos = parseNum(globalMaxPos);
+    const maxPosWithExpired = parseNum(globalMaxPosWithExpired);
+    const positionLoss = parseNum(globalPositionLossPct);
+    if (!Number.isFinite(maxPos) || maxPos < 0 || maxPos > 200) {
+      setError("Max поз.: 0–200"); return;
     }
-    if (!Number.isFinite(maxPosWithExpired) || maxPosWithExpired < 0 || maxPosWithExpired > 50) {
-      setError("Max поз. + протух.: 0–50"); return;
+    if (!Number.isFinite(maxPosWithExpired) || maxPosWithExpired < 0 || maxPosWithExpired > 200) {
+      setError("Max поз. + протух.: 0–200"); return;
     }
     if (!Number.isFinite(positionLoss) || positionLoss < 0 || positionLoss > 100) {
       setError("Max убыток по позиции: 0–100 %"); return;
@@ -661,7 +663,7 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
               type="number"
               step="1"
               min="0"
-              max="50"
+              max="200"
               value={globalMaxPos}
               onChange={e => { markDirty("maxPos", e.target.value, tradingStatus?.max_positions); setGlobalMaxPos(e.target.value); }}
               onKeyDown={e => { if (e.key === "Enter") void applyGlobalLimits(); }}
@@ -676,7 +678,7 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
               type="number"
               step="1"
               min="0"
-              max="50"
+              max="200"
               value={globalMaxPosWithExpired}
               onChange={e => { markDirty("maxPosWithExpired", e.target.value, tradingStatus?.max_positions_with_expired); setGlobalMaxPosWithExpired(e.target.value); }}
               onKeyDown={e => { if (e.key === "Enter") void applyGlobalLimits(); }}
@@ -688,8 +690,9 @@ export default function LivePanel({ bots, onChanged }: { bots: AnyBot[]; onChang
             <span className="text-zinc-500">Max убыток по позиции, %: </span>
             <span className="font-mono font-semibold text-zinc-100">{tradingStatus?.max_position_loss_pct ?? "—"}</span>
             <input
-              type="number"
-              step="1"
+              type="text"
+              inputMode="decimal"
+              step="any"
               min="0"
               max="100"
               value={globalPositionLossPct}
@@ -922,6 +925,16 @@ return (
                 </Button>
               </div>
 
+              {pos && (
+                <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                  <span className="text-zinc-400">Стоп (SL):</span>
+                  <span className="font-mono text-red-300">{pos.sl_price != null ? fmtPrice(pos.sl_price) : "—"}</span>
+                  <span className="text-zinc-400">Тейк 1:</span>
+                  <span className="font-mono text-emerald-300">{pos.tp1_price != null ? fmtPrice(pos.tp1_price) : "—"}</span>
+                  <span className="text-zinc-400">Тейк 2:</span>
+                  <span className="font-mono text-emerald-300">{pos.tp2_price != null ? fmtPrice(pos.tp2_price) : "—"}</span>
+                </div>
+              )}
               <div className="mt-3 grid grid-cols-2 gap-2">
                 <div className="flex items-end gap-2">
                   <span className="text-xs text-zinc-400">Реальный размер:</span>
@@ -993,6 +1006,9 @@ return (
               <th className="pr-3">trade_mode</th>
               <th className="pr-3" title="chain_mode: fee_addon_x2 — удвоение позиции на каждом шаге реверс-цепочки">2x</th>
               <th className="pr-3">margin_usd (позиция = ×плечо)</th><th className="pr-3">pos_usd (реал)</th>
+              <th className="pr-3" title="Стоп-лосс открытой позиции">Стоп (SL)</th>
+              <th className="pr-3" title="Тейк-профит 1 открытой позиции">Тейк 1 (TP1)</th>
+              <th className="pr-3" title="Тейк-профит 2 открытой позиции">Тейк 2 (TP2)</th>
               <th className="pr-3">free % (маржа от своб. депозита)</th>
               <th className="pr-3">протухание, мин</th>
               <th className="pr-3" title="Через сколько минут позиция перестаёт занимать слот max_positions (не закрывается)">слот, мин</th>
@@ -1096,6 +1112,15 @@ return (
                   </td>
                   <td className="pr-3 text-xs font-mono text-zinc-400">
                     ${realPosUsd.toFixed(2)}
+                  </td>
+                  <td className={`pr-3 font-mono ${pos?.sl_price != null ? "text-red-300" : "text-zinc-600"}`} title="Стоп-лосс">
+                    {pos?.sl_price != null ? fmtPrice(pos.sl_price) : "—"}
+                  </td>
+                  <td className={`pr-3 font-mono ${pos?.tp1_price != null ? "text-emerald-300" : "text-zinc-600"}`} title="Тейк-профит 1">
+                    {pos?.tp1_price != null ? fmtPrice(pos.tp1_price) : "—"}
+                  </td>
+                  <td className={`pr-3 font-mono ${pos?.tp2_price != null ? "text-emerald-300" : "text-zinc-600"}`} title="Тейк-профит 2">
+                    {pos?.tp2_price != null ? fmtPrice(pos.tp2_price) : "—"}
                   </td>
                   <td className="pr-3">
                     <input

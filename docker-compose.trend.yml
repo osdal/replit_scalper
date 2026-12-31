@@ -1,0 +1,103 @@
+# ============================================================
+#  Trend-модуль: внутридневной тренд 4h + ранние 1h/15m
+#
+#  Отдельный read-only сервис. НЕ входит в основной docker-compose.yml и
+#  не перезапускает api-*/dashboard-* контейнеры: запускается по команде и
+#  общается с API только через файлы в ./data и ./logs.
+#
+#  Выходы (на хосте):
+#    data/trend_live.json                 / data/trend_testnet.json
+#    logs/trend_decisions_live.jsonl      / logs/trend_decisions_testnet.jsonl
+#  Входы:
+#    data/bot_live.db / data/bot.db — SQLite read-only, только таблица bots
+#    bot/data/binance_gate_<env>.json.* — общий с ботами AccountGate
+#
+#  Запуск (после согласования):
+#    docker compose -f docker-compose.trend.yml up -d trend-live
+#    docker compose -f docker-compose.trend.yml logs -f trend-live
+#    docker compose -f docker-compose.trend.yml down
+#
+#  Разовый расчёт без WS (не занимает lock и не трогает рабочий снимок, если
+#  переопределить пути):
+#    docker compose -f docker-compose.trend.yml run --rm trend-live \
+#      python3 -m services.trend.app --once --symbols BTCUSDT,ETHUSDT
+#
+#  ВАЖНО: образ replit_scalper-api уже содержит python3, aiohttp, websockets
+#  и binance. Build не нужен. restart: unless-stopped действует только после
+#  первого явного запуска контейнера.
+# ============================================================
+
+x-trend-base: &trend-base
+  image: replit_scalper-api
+  working_dir: /app
+  restart: unless-stopped
+  # Только публичные данные Binance; входящие порты и сеть compose не нужны.
+  command: python3 -m services.trend.app
+  volumes:
+    # Код trend-модуля читается из репозитория (ro), без копирования в образ.
+    - ./services/trend:/app/services/trend:ro
+    # Общий AccountGate ботов: код читаем, gate-файлы пишем в bot/data.
+    - ./bot/binance_gate.py:/app/bot/binance_gate.py:ro
+    - ./bot/data:/app/bot/data
+    # data/ — БД (read-only через SQLite URI), снимок trend_<env>.json, lock;
+    # logs/ — JSONL решений сервиса.
+    - ./data:/app/data
+    - ./logs:/app/logs
+  healthcheck:
+    # Снимок должен быть свежим (не старше snapshot_max_age_sec), status=ok и
+    # от того же окружения. Если сервис завис/потерял сеть — контейнер unhealthy.
+    test:
+      - CMD-SHELL
+      - >-
+        python3 -c "import json,os,sys,time; e=os.environ.get('TREND_ENV','live');
+        s=json.load(open('/app/data/trend_%s.json' % e));
+        age=time.time()-float(s.get('updated_at_ms',0))/1000.0;
+        limit=float((s.get('config') or {}).get('snapshot_max_age_sec',1800));
+        sys.exit(0 if s.get('status')=='ok' and s.get('env')==e and age<=limit else 1)"
+    interval: 60s
+    timeout: 10s
+    retries: 3
+    # Первый прогрев 66 символов занимает ~80-120 с.
+    start_period: 180s
+
+services:
+  trend-live:
+    <<: *trend-base
+    container_name: replit_scalper-trend-live
+    environment:
+      - TREND_ENV=live
+      - BOT_ENV=live
+      - BINANCE_TESTNET=false
+      # Вселенная: DISTINCT symbol из data/bot_live.db (SQLite read-only).
+      - TREND_DB_PATH=/app/data/bot_live.db
+      - TREND_CONFIG=/app/services/trend/config.json
+      - TREND_LOG_LEVEL=INFO
+      # Общий с ботами gate (bot/data/binance_gate_live.json.*), значения как
+      # в api-live: header-вес корректен на mainnet, shed_at 0.35.
+      - BINANCE_GATE_ENABLED=1
+      - BINANCE_WEIGHT_LIMIT_1M=2400
+      - BINANCE_SHED_AT=0.35
+      - BINANCE_WEIGHT_SOURCE=header
+      - BINANCE_BAN_FALLBACK_SEC=30
+      - PYTHONDONTWRITEBYTECODE=1
+      - PYTHONUNBUFFERED=1
+
+  trend-testnet:
+    <<: *trend-base
+    container_name: replit_scalper-trend-testnet
+    environment:
+      - TREND_ENV=testnet
+      - BOT_ENV=testnet
+      - BINANCE_TESTNET=true
+      - TREND_DB_PATH=/app/data/bot.db
+      - TREND_CONFIG=/app/services/trend/config.json
+      - TREND_LOG_LEVEL=INFO
+      # Как в api-testnet: на testnet X-MBX-USED-WEIGHT-1M общий для среды,
+      # поэтому вес считаем локально (BINANCE_WEIGHT_SOURCE=local), shed_at 0.5.
+      - BINANCE_GATE_ENABLED=1
+      - BINANCE_WEIGHT_LIMIT_1M=2400
+      - BINANCE_SHED_AT=0.5
+      - BINANCE_WEIGHT_SOURCE=local
+      - BINANCE_BAN_FALLBACK_SEC=30
+      - PYTHONDONTWRITEBYTECODE=1
+      - PYTHONUNBUFFERED=1

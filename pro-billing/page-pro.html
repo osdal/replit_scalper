@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>PRO доступ — AI Chart Terminal</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="static/pro.css">
+  <script defer src="static/pro.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark">AI</span>
+        <span>AI Chart Terminal<small>PRO access</small></span>
+      </div>
+      <nav class="nav">
+        <a href="https://ai-chart.duckdns.org/">Терминал</a>
+        <a href="/download/ai-chart-terminal.zip">Скачать архив</a>
+        <a href="/pro/admin">Админка</a>
+      </nav>
+    </header>
+
+    <main>
+      <section id="loading-view" class="loading">Загрузка…</section>
+
+      <section id="auth-view" class="auth-wrap hidden">
+        <div class="card auth-card">
+          <h1 class="card-title">Доступ PRO</h1>
+          <p>Войдите через Telegram, чтобы продлить локальную PRO-версию. 1 USDT = 1 сутки, оплата в USDT в сети BNB Smart Chain (BEP20).</p>
+          <div id="tg-login" class="tg-slot"></div>
+          <div id="auth-note" class="notice warn hidden"></div>
+          <div id="dev-login" class="hidden">
+            <div class="divider"></div>
+            <button id="dev-login-btn" class="btn btn-sm" type="button">Войти как тестовый пользователь</button>
+            <div class="tiny muted" style="margin-top:6px;">DEV-режим: только для локальной проверки</div>
+          </div>
+          <p class="tiny muted" style="margin-bottom:0;">Комиссия сети BSC (BNB за газ) оплачивается клиентом. Приватный ключ и seed-фраза нигде не запрашиваются.</p>
+        </div>
+      </section>
+
+      <section id="app-view" class="hidden">
+        <h1 class="page-title">Личный кабинет PRO</h1>
+        <p class="page-subtitle">Telegram-аккаунт, срок доступа и оплата USDT BEP20. PRO-версия ставится локально, Binance-ключи остаются у клиента.</p>
+
+        <div id="global-notice" class="notice warn hidden"></div>
+
+        <div class="card">
+          <div class="status-grid">
+            <div>
+              <div class="user-line">
+                <div id="avatar" class="avatar">?</div>
+                <div>
+                  <div id="user-name" class="user-name">…</div>
+                  <div id="user-handle" class="user-handle">…</div>
+                </div>
+              </div>
+              <div id="access-pill" class="pill neutral">…</div>
+              <div id="access-message" class="small muted" style="margin-top:8px;"></div>
+            </div>
+            <button id="logout-btn" class="btn btn-ghost btn-sm" type="button">Выйти</button>
+          </div>
+          <div class="divider"></div>
+          <div class="metrics">
+            <div class="metric">
+              <div class="metric-label">Оплачено до</div>
+              <div id="paid-until" class="metric-value mono">—</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">Осталось суток</div>
+              <div id="days-left" class="metric-value mono">0</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Продлить доступ</h2>
+            <span class="pill neutral">1 USDT = 1 сутки</span>
+          </div>
+          <div id="wallet-missing" class="notice warn hidden">Приём USDT ещё не настроен: не указан BEP20-кошелёк. Оплата временно недоступна.</div>
+          <div class="small muted" style="margin-bottom:10px;">
+            Выберите целое число суток. К сумме добавляются уникальные 3 знака после запятой — отправьте <b>точную сумму</b>, иначе платёж не будет распознан автоматически.
+          </div>
+          <div class="day-picker" id="day-picker">
+            <button class="day-chip selected" type="button" data-days="1">1</button>
+            <button class="day-chip" type="button" data-days="3">3</button>
+            <button class="day-chip" type="button" data-days="7">7</button>
+            <button class="day-chip" type="button" data-days="30">30</button>
+          </div>
+          <div class="form-row">
+            <div class="field" style="width:160px;">
+              <label for="days-input">Своё число суток</label>
+              <input id="days-input" class="input mono" type="number" min="1" step="1" value="1">
+            </div>
+            <button id="create-invoice-btn" class="btn btn-primary" type="button">Создать инвойс</button>
+          </div>
+
+          <div id="invoice-panel" class="invoice-box hidden">
+            <div class="invoice-top">
+              <div>
+                <div class="tiny muted">Сумма к отправке</div>
+                <div id="inv-amount" class="invoice-amount">0.000<small>USDT</small></div>
+              </div>
+              <div>
+                <div class="tiny muted" style="text-align:right;">Действует до истечения</div>
+                <div id="inv-countdown" class="countdown">00:00</div>
+              </div>
+            </div>
+            <div class="small muted">
+              Сеть: <b id="inv-network">BEP20 (BNB Smart Chain)</b> · <span id="inv-days">1</span> сут.
+            </div>
+            <div class="invoice-grid">
+              <div>
+                <div class="tiny muted" style="margin-bottom:4px;">Адрес получателя — только сеть BEP20</div>
+                <div class="addr-box">
+                  <code id="inv-address">—</code>
+                  <button id="copy-address-btn" class="btn btn-sm" type="button">Копировать</button>
+                </div>
+                <div class="tiny muted" style="margin-top:8px;">
+                  Отправьте USDT BEP20 на этот адрес. Для газа нужно немного BNB. Сумма должна совпадать точно.
+                </div>
+              </div>
+            </div>
+            <div id="inv-status" class="notice" style="margin-top:12px; margin-bottom:0;">Ожидаем платёж…</div>
+            <div class="invoice-actions">
+              <button id="cancel-invoice-btn" class="btn btn-danger btn-sm" type="button">Отменить инвойс</button>
+              <button id="new-invoice-btn" class="btn btn-sm hidden" type="button">Создать новый инвойс</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Лицензия локальной PRO-версии</h2>
+            <span class="pill neutral">1 установка на аккаунт</span>
+          </div>
+          <div class="small muted" style="margin-bottom:12px;">
+            PRO-версия устанавливается локально: Binance-ключи и боты остаются на вашем компьютере.
+            Скачайте архив, установите и активируйте кодом. Активная лицензия разрешает все 66 пар одновременно.
+          </div>
+          <div id="license-paid-needed" class="notice warn hidden">
+            Оплата доступа не активна. После оплаты USDT BEP20 здесь появится код активации для включения PRO.
+          </div>
+          <div id="license-install-box" class="notice hidden"></div>
+          <div id="license-code-box" class="hidden">
+            <div class="tiny muted">Код активации (одноразовый)</div>
+            <div class="code-box">
+              <code id="license-code">—</code>
+              <button id="copy-code-btn" class="btn btn-sm" type="button">Копировать</button>
+            </div>
+            <div id="license-code-expiry" class="tiny muted" style="margin-top:6px;"></div>
+          </div>
+          <div class="license-actions">
+            <button id="get-code-btn" class="btn btn-primary btn-sm" type="button">Получить код активации</button>
+            <a id="download-archive-btn" class="btn btn-sm" href="/download/ai-chart-terminal.zip">Скачать архив</a>
+            <button id="unbind-btn" class="btn btn-danger btn-sm hidden" type="button">Отвязать установку</button>
+          </div>
+          <div class="divider"></div>
+          <div class="small muted">
+            Как активировать: 1) скачайте и установите архив; 2) откройте локальный дашборд →
+            «Лицензия»; 3) вставьте код. При истечении срока новые входы и запуск новых пар блокируются,
+            но управление открытыми позициями, закрытие, Stop/Kill и TP/SL продолжают работать.
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">История платежей</h2>
+            <button id="refresh-btn" class="btn btn-ghost btn-sm" type="button">Обновить</button>
+          </div>
+          <div id="history-empty" class="muted small">Платежей пока нет.</div>
+          <div class="table-wrap">
+            <table id="history-table" class="hidden">
+              <thead>
+                <tr>
+                  <th>Дата</th>
+                  <th>Суток</th>
+                  <th>Сумма</th>
+                  <th>Статус</th>
+                  <th>Tx</th>
+                </tr>
+              </thead>
+              <tbody id="history-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="footer">
+          Оплата является добровольным донатом и не является инвестиционной рекомендацией. Фьючерсы с плечом — высокорисковый инструмент; можно потерять весь депозит. PRO-версия устанавливается локально, Binance-ключи остаются у клиента.
+        </div>
+      </section>
+    </main>
+  </div>
+  <div id="toast" class="toast hidden"></div>
+</body>
+</html>

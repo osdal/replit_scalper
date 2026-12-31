@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>Админка PRO — AI Chart Terminal</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="static/pro.css">
+  <script defer src="static/admin.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark">AI</span>
+        <span>AI Chart Terminal<small>PRO admin</small></span>
+      </div>
+      <nav class="nav">
+        <a href="/pro/">Кабинет</a>
+        <a href="https://ai-chart.duckdns.org/">Терминал</a>
+      </nav>
+    </header>
+
+    <main>
+      <h1 class="page-title">Админка PRO</h1>
+      <p class="page-subtitle">Пользователи, инвойсы, ручные корректировки срока и неподтверждённые переводы.</p>
+
+      <div id="admin-login" class="card">
+        <h2 class="card-title">Вход в админку</h2>
+        <div class="small muted" style="margin-bottom:10px;">Введите токен <code>PRO_BILLING_ADMIN_TOKEN</code> из конфигурации сервиса.</div>
+        <div class="form-row">
+          <div class="field" style="flex:1; min-width:220px;">
+            <label for="admin-token-input">Токен админа</label>
+            <input id="admin-token-input" class="input mono" type="password" autocomplete="off" placeholder="admin token">
+          </div>
+          <button id="admin-login-btn" class="btn btn-primary" type="button">Войти</button>
+        </div>
+        <div id="admin-login-error" class="notice error hidden" style="margin-top:12px; margin-bottom:0;"></div>
+      </div>
+
+      <div id="admin-app" class="hidden">
+        <div id="admin-note" class="notice warn hidden"></div>
+        <div class="stats-row" id="stats-row"></div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Пользователи</h2>
+            <div style="display:flex; gap:8px;">
+              <button id="admin-refresh-btn" class="btn btn-ghost btn-sm" type="button">Обновить</button>
+              <button id="admin-logout-btn" class="btn btn-ghost btn-sm" type="button">Забыть токен</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Telegram</th>
+                  <th>Имя</th>
+                  <th>Оплачено до</th>
+                  <th>Активен</th>
+                  <th>Суток</th>
+                </tr>
+              </thead>
+              <tbody id="users-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="admin-grid" style="margin-top:14px;">
+          <div class="card">
+            <h2 class="card-title">Начислить сутки вручную</h2>
+            <div class="action-box">
+              <div class="form-row">
+                <div class="field">
+                  <label for="grant-user-id">ID пользователя</label>
+                  <input id="grant-user-id" class="input mono" type="number" min="1" step="1">
+                </div>
+                <div class="field">
+                  <label for="grant-days">Суток</label>
+                  <input id="grant-days" class="input mono" type="number" min="1" step="1" value="1">
+                </div>
+                <div class="field" style="flex:1; min-width:140px;">
+                  <label for="grant-note">Комментарий</label>
+                  <input id="grant-note" class="input" type="text" placeholder="например, ручной перевод">
+                </div>
+                <button id="grant-btn" class="btn btn-primary btn-sm" type="button">Начислить</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2 class="card-title">Подтвердить инвойс вручную</h2>
+            <div class="action-box">
+              <div class="form-row">
+                <div class="field">
+                  <label for="confirm-invoice-id">ID инвойса</label>
+                  <input id="confirm-invoice-id" class="input mono" type="number" min="1" step="1">
+                </div>
+                <div class="field" style="flex:1; min-width:180px;">
+                  <label for="confirm-tx">tx_hash (необязательно)</label>
+                  <input id="confirm-tx" class="input mono" type="text" placeholder="0x…">
+                </div>
+                <button id="confirm-btn" class="btn btn-primary btn-sm" type="button">Подтвердить</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:14px;">
+          <h2 class="card-title">Инвойсы</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>User</th>
+                  <th>Создан</th>
+                  <th>Суток</th>
+                  <th>Сумма</th>
+                  <th>Статус</th>
+                  <th>Истекает</th>
+                  <th>Tx</th>
+                </tr>
+              </thead>
+              <tbody id="invoices-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:14px;">
+          <h2 class="card-title">Неподтверждённые / неопознанные переводы</h2>
+          <div id="unmatched-empty" class="muted small">Нет записей.</div>
+          <div class="table-wrap">
+            <table id="unmatched-table" class="hidden">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Tx</th>
+                  <th>Сумма</th>
+                  <th>Блок</th>
+                  <th>Статус</th>
+                  <th>Обнаружен</th>
+                </tr>
+              </thead>
+              <tbody id="unmatched-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+  <div id="toast" class="toast hidden"></div>
+</body>
+</html>

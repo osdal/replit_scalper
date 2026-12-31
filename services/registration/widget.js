@@ -15,6 +15,18 @@
 
   var cfg = { ready: false, bot_username: "", bot_name: "", platform: "OSDAL Scalper" };
 
+  // ID установки бота из ссылки ?install=<installation_id>: привяжем регистрацию
+  // к конкретной установке, чтобы владелец видел её в списке пользователей.
+  var INSTALL_ID = (function () {
+    try {
+      var v = new URLSearchParams(window.location.search).get("install") || "";
+      v = v.trim();
+      return /^[A-Za-z0-9._:-]{8,128}$/.test(v) ? v : "";
+    } catch (e) {
+      return "";
+    }
+  })();
+
   // ───────────────────────── стили ─────────────────────────
   var CSS = "html,body{background:#eef3f8;margin:0;padding:0;min-height:100vh;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;}"
     + "#osd-register-root{--osd-bg:#eef3f8;--osd-card:#ffffff;--osd-line:#e2e8f0;--osd-text:#1f2937;--osd-muted:#64748b;--osd-accent:#2aabee;--osd-ok:#22c55e;--osd-err:#ef4444;"
@@ -97,6 +109,9 @@
       "  <li>Личный кабинет с историей сделок и балансом</li>" +
       "  <li>Уведомления о входе в сделку и закрытии по TP</li>" +
       "</ul>" +
+      (INSTALL_ID
+        ? '<div class="osd-alert ok">Регистрация привяжет эту установку бота к вашему Telegram-аккаунту.</div>'
+        : "") +
       '<label class="osd-consent" id="osd-consent-wrap">' +
       '  <input type="checkbox" id="osd-consent" />' +
       '  <span>Я согласен(а) на получение сообщений от бота в Telegram — уведомления о сделках, доступе и сервисных событиях. Без этого согласия регистрация невозможна (защита от спама).</span>' +
@@ -213,6 +228,7 @@
       hash: user.hash,
       consent: true
     };
+    if (INSTALL_ID) payload.installation_id = INSTALL_ID;
     var slot = document.getElementById("osd-tg-slot");
     if (slot) slot.innerHTML = '<div class="osd-loading"><span class="osd-spinner"></span>Проверяем подпись Telegram…</div>';
 

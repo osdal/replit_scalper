@@ -48,6 +48,11 @@ export default defineConfig(({ mode }) => {
     },
     server: {
       port: 5173,
+      // Отключаем HMR-websocket: при переключении на другое приложение
+      // (например, Claude) соединение с dev-сервером теряется, и клиент
+      // Vite после неудачного ping перезагружает страницу. Поиск изменений
+      // в коде — вручную (F5 / перезапуск контейнера).
+      hmr: false,
       // Доступ через внешний домен (Caddy → 127.0.0.1:517x). Без этого Vite
       // отвечает 403 "Blocked request" на любой Host, кроме localhost.
       allowedHosts: [".duckdns.org", ".sslip.io"],

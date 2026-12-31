@@ -16,6 +16,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import sqlite3
@@ -25,7 +26,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 
 try:
     from profile import get_profile, render_profile_html, get_positions
@@ -41,12 +42,21 @@ CONFIG_PATH = os.environ.get(
 )
 HOST = os.environ.get("REGISTRATION_HOST", "127.0.0.1")
 PORT = int(os.environ.get("REGISTRATION_PORT", "5100"))
+PRO_BILLING_DB = os.environ.get(
+    "PRO_BILLING_DB", os.path.join(BASE_DIR, "pro-billing", "data", "billing.db")
+)
+PRO_BILLING_ENV = os.environ.get(
+    "PRO_BILLING_ENV", os.path.join(BASE_DIR, "pro-billing", ".env")
+)
+PRO_BILLING_URL = os.environ.get("PRO_BILLING_URL", "http://127.0.0.1:5110").rstrip("/")
+INSTALLATION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 
 # Свежесть подписи Telegram (секунды). 1 сутки — с запасом на смену часового пояса.
 MAX_AUTH_AGE_SEC = 24 * 60 * 60
 
 ALLOWED_ORIGINS = {
     "https://osdal.duckdns.org",
+    "https://ai-chart.duckdns.org",
     "https://scalper-bot.duckdns.org",
     "https://92-5-180-72.sslip.io",
     "http://localhost:5176",
@@ -91,6 +101,7 @@ def ensure_schema() -> None:
         "registered_via": "TEXT",
         "consent_messages": "INTEGER NOT NULL DEFAULT 0",
         "consent_at": "TEXT",
+        "installation_id": "TEXT",
     }
     with connect() as conn:
         cols = table_columns(conn, "users")
@@ -102,6 +113,10 @@ def ensure_schema() -> None:
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_id "
             "ON users(telegram_id) WHERE telegram_id IS NOT NULL"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_users_installation_id "
+            "ON users(installation_id) WHERE installation_id IS NOT NULL"
         )
         conn.commit()
 
@@ -359,7 +374,7 @@ def verify_telegram_payload(payload: dict, bot_token: str) -> tuple[bool, str]:
     # но НЕ включает его в подпись. Исключаем и его, и служебный hash.
     # Значения приводим к строке: JSON-булевы (_fields consent) и числа должны
     # давать тот же вид, что в query-строке виджета.
-    ignored = {"hash", "consent"}
+    ignored = {"hash", "consent", "installation_id"}
     data_check_string = "\n".join(
         f"{key}={payload[key]}"
         for key in sorted(payload)
@@ -491,6 +506,7 @@ def user_row_to_dict(row: sqlite3.Row) -> dict:
         "last_login_at": row["last_login_at"],
         "consent_messages": bool(row["consent_messages"]) if "consent_messages" in row.keys() else False,
         "consent_at": row["consent_at"] if "consent_at" in row.keys() else None,
+        "installation_id": row["installation_id"] if "installation_id" in row.keys() else None,
         "profile_slug": (row["telegram_username"] or ("tg" + str(row["id"]))),
         "profile_url": "/u/" + (row["telegram_username"] or ("tg" + str(row["id"]))),
         "balance_usd": float(row["balance_usd"] or 0),
@@ -501,6 +517,7 @@ def user_row_to_dict(row: sqlite3.Row) -> dict:
 
 def register_telegram_user(payload: dict) -> dict:
     cfg = load_config()
+    installation_id = normalize_installation_id(payload.get("installation_id"))
     ok, err = verify_telegram_payload(payload, cfg["bot_token"])
     if not ok:
         raise ValueError(err)
@@ -520,31 +537,45 @@ def register_telegram_user(payload: dict) -> dict:
 
         if existing:
             user_id = existing["id"]
+            if installation_id:
+                taken = conn.execute(
+                    "SELECT id FROM users WHERE installation_id = ? AND id != ?",
+                    (installation_id, user_id),
+                ).fetchone()
+                if taken:
+                    raise ValueError("Эта установка уже привязана к другому Telegram-аккаунту")
             conn.execute(
                 """UPDATE users SET telegram_username = COALESCE(?, telegram_username),
                                     first_name = COALESCE(?, first_name),
                                     last_name = COALESCE(?, last_name),
                                     photo_url = COALESCE(?, photo_url),
                                     last_login_at = ?, updated_at = ?,
+                                    installation_id = COALESCE(?, installation_id),
                                     consent_messages = CASE WHEN ? THEN 1 ELSE consent_messages END,
                                     consent_at = CASE WHEN ? AND consent_at IS NULL THEN ? ELSE consent_at END
                    WHERE id = ?""",
                 (username, first_name, last_name, photo_url, now, now,
-                 1 if consent else 0, 1 if consent else 0, now, user_id),
+                 installation_id, 1 if consent else 0, 1 if consent else 0, now, user_id),
             )
             already = True
         else:
+            if installation_id:
+                taken = conn.execute(
+                    "SELECT id FROM users WHERE installation_id = ?", (installation_id,)
+                ).fetchone()
+                if taken:
+                    raise ValueError("Эта установка уже привязана к другому Telegram-аккаунту")
             email = f"tg{telegram_id}@telegram.local"
             cur = conn.execute(
                 """INSERT INTO users
                        (email, password_hash, role, created_at, updated_at,
                         telegram_id, telegram_username, first_name, last_name, photo_url,
                         status, source, last_login_at, registered_via,
-                        consent_messages, consent_at)
+                        consent_messages, consent_at, installation_id)
                    VALUES (?, '', 'buyer', ?, ?, ?, ?, ?, ?, ?, 'active', 'telegram', ?, 'telegram-widget',
-                           ?, ?)""",
+                           ?, ?, ?)""",
                 (email, now, now, telegram_id, username, first_name, last_name, photo_url, now,
-                 1 if consent else 0, now if consent else None),
+                 1 if consent else 0, now if consent else None, installation_id),
             )
             user_id = int(cur.lastrowid)
             conn.execute(
@@ -626,7 +657,8 @@ def list_users(limit: int = 500) -> list:
                LIMIT ?""",
             (limit,),
         ).fetchall()
-    return [user_row_to_dict(r) for r in rows]
+    index = load_billing_index()
+    return [attach_license(user_row_to_dict(r), index) for r in rows]
 
 
 def cleanup_orphan_accounts() -> int:
@@ -740,6 +772,499 @@ def update_user_status(user_id: int, status: str) -> dict:
     return {"ok": True, "id": user_id, "status": status}
 
 
+# ─────────────────── админ-доступ (cookie настроек / токен) ───────────────────
+
+def _settings_password() -> str:
+    return os.environ.get("SETTINGS_PASSWORD", "")
+
+
+def _settings_admin_token() -> str:
+    return os.environ.get("SETTINGS_ADMIN_TOKEN", "").strip()
+
+
+def registration_admin_token() -> str:
+    return os.environ.get("REGISTRATION_ADMIN_TOKEN", "").strip()
+
+
+def admin_configured() -> bool:
+    return bool(
+        registration_admin_token() or _settings_password() or _settings_admin_token()
+    )
+
+
+def _settings_session_key() -> bytes | None:
+    """Тот же ключ, что в artifacts/api-server/src/lib/settingsAuth.ts."""
+    explicit = os.environ.get("SETTINGS_SESSION_SECRET", "").strip()
+    if explicit:
+        return hashlib.sha256(explicit.encode("utf-8")).digest()
+    base = _settings_password() or _settings_admin_token()
+    if not base:
+        return None
+    return hashlib.sha256(f"settings-session|{base}".encode("utf-8")).digest()
+
+
+def _parse_cookies(header: str | None) -> dict:
+    out = {}
+    for part in str(header or "").split(";"):
+        idx = part.find("=")
+        if idx < 0:
+            continue
+        name = part[:idx].strip()
+        if not name:
+            continue
+        raw = part[idx + 1:].strip()
+        try:
+            out[name] = unquote(raw)
+        except Exception:  # noqa: BLE001
+            out[name] = raw
+    return out
+
+
+def _valid_settings_session(cookie: str | None) -> bool:
+    if not cookie:
+        return False
+    exp_raw, sep, sig = cookie.partition(".")
+    if not sep or not sig:
+        return False
+    try:
+        exp = int(exp_raw)
+    except (TypeError, ValueError):
+        return False
+    if exp <= int(time.time()):
+        return False
+    key = _settings_session_key()
+    if key is None:
+        return False
+    expected = base64.urlsafe_b64encode(
+        hmac.new(key, str(exp).encode("utf-8"), hashlib.sha256).digest()
+    ).rstrip(b"=").decode("ascii")
+    return hmac.compare_digest(sig, expected)
+
+
+# ─────────────────────── PRO-биллинг: лицензии пользователей ───────────────────
+
+def normalize_installation_id(value) -> str | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if not INSTALLATION_ID_RE.match(raw):
+        raise ValueError("Некорректный installation_id")
+    return raw
+
+
+def billing_connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(PRO_BILLING_DB, timeout=15.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 15000")
+    return conn
+
+
+def _parse_utc(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    raw = str(value).strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _license_fields(pro_user: dict | None, installations: list) -> dict:
+    paid_until = pro_user.get("paid_until") if pro_user else None
+    active = False
+    days_left_val = 0
+    exp = _parse_utc(paid_until)
+    if exp is not None:
+        rem = (exp - datetime.now(timezone.utc)).total_seconds()
+        if rem > 0:
+            active = True
+            days_left_val = max(1, int(math.ceil(rem / 86400.0)))
+    active_inst = next(
+        (i for i in installations if i.get("status") == "active"), None
+    )
+    return {
+        "exists": bool(pro_user),
+        "pro_user_id": pro_user.get("id") if pro_user else None,
+        "paid_until": paid_until,
+        "active": active,
+        "days_left": days_left_val,
+        "gift_usd": int(pro_user.get("gift_usd") or 0) if pro_user else 0,
+        "paid_days_total": int(pro_user.get("paid_days_total") or 0) if pro_user else 0,
+        "active_installation_id": (
+            active_inst.get("installation_id") if active_inst else None
+        ),
+        "installations": installations,
+    }
+
+
+def load_billing_index() -> dict:
+    """Снимок PRO-биллинга: пользователи (по tg/id) и установки."""
+    index = {
+        "users_by_tg": {},
+        "users_by_id": {},
+        "installs_by_user": {},
+        "installs_by_inst": {},
+        "available": False,
+    }
+    if not os.path.exists(PRO_BILLING_DB):
+        return index
+    try:
+        conn = billing_connect()
+    except sqlite3.Error as exc:
+        print(f"[WARN] billing db open: {exc}", flush=True)
+        return index
+    try:
+        users = conn.execute(
+            "SELECT id, telegram_id, username, first_name, last_name, status, paid_until, created_at "
+            "FROM users"
+        ).fetchall()
+        installs = conn.execute(
+            "SELECT id, user_id, installation_id, device_name, app_version, status, "
+            "activated_at, last_seen_at, revoked_at FROM installations ORDER BY id DESC"
+        ).fetchall()
+        paid_days = {}
+        gifts = {}
+        try:
+            for r in conn.execute(
+                "SELECT user_id, COALESCE(SUM(credited_days), 0) AS total FROM invoices "
+                "WHERE status = 'paid' GROUP BY user_id"
+            ):
+                paid_days[int(r["user_id"])] = int(r["total"] or 0)
+        except sqlite3.Error:
+            pass
+        try:
+            for r in conn.execute("SELECT user_id, amount_usd FROM user_gifts"):
+                gifts[int(r["user_id"])] = max(0, int(r["amount_usd"] or 0))
+        except sqlite3.Error:
+            pass
+        index["available"] = True
+    except sqlite3.Error as exc:
+        print(f"[WARN] billing db read: {exc}", flush=True)
+        return index
+    finally:
+        conn.close()
+
+    for row in users:
+        pro_id = int(row["id"])
+        gift_usd = gifts.get(pro_id, 0)
+        item = {
+            "id": pro_id,
+            "telegram_id": int(row["telegram_id"]),
+            "username": row["username"],
+            "first_name": row["first_name"],
+            "last_name": row["last_name"],
+            "status": row["status"],
+            "paid_until": row["paid_until"],
+            "gift_usd": gift_usd,
+            "paid_days_total": paid_days.get(pro_id, 0) + gift_usd,
+            "created_at": row["created_at"],
+        }
+        index["users_by_tg"][item["telegram_id"]] = item
+        index["users_by_id"][item["id"]] = item
+
+    for row in installs:
+        item = {
+            "id": int(row["id"]),
+            "user_id": int(row["user_id"]),
+            "installation_id": row["installation_id"],
+            "device_name": row["device_name"],
+            "app_version": row["app_version"],
+            "status": row["status"],
+            "activated_at": row["activated_at"],
+            "last_seen_at": row["last_seen_at"],
+            "revoked_at": row["revoked_at"],
+        }
+        index["installs_by_user"].setdefault(item["user_id"], []).append(item)
+        index["installs_by_inst"][item["installation_id"]] = item
+    return index
+
+
+def _find_pro_user(index: dict, telegram_id, installation_id) -> dict | None:
+    if telegram_id is not None:
+        try:
+            pro = index["users_by_tg"].get(int(telegram_id))
+        except (TypeError, ValueError):
+            pro = None
+        if pro:
+            return pro
+    if installation_id:
+        inst = index["installs_by_inst"].get(installation_id)
+        if inst:
+            return index["users_by_id"].get(inst["user_id"])
+    return None
+
+
+def attach_license(user: dict, index: dict) -> dict:
+    pro = _find_pro_user(index, user.get("telegram_id"), user.get("installation_id"))
+    inst_list = []
+    if pro:
+        inst_list = index["installs_by_user"].get(pro["id"], [])
+    elif user.get("installation_id"):
+        inst = index["installs_by_inst"].get(user["installation_id"])
+        if inst:
+            inst_list = [inst]
+    license_info = _license_fields(pro, inst_list)
+    reg_inst = user.get("installation_id")
+    license_info["installation_bound"] = bool(
+        reg_inst and any(
+            i.get("installation_id") == reg_inst and i.get("status") == "active"
+            for i in inst_list
+        )
+    )
+    user["license"] = license_info
+    return user
+
+
+def _get_reg_user(user_id: int) -> dict:
+    with connect() as conn:
+        row = conn.execute(
+            """SELECT u.*, COALESCE(a.balance_usd, 0) AS balance_usd,
+                      COALESCE(a.high_water_mark_usd, 0) AS hwm_usd,
+                      (SELECT COUNT(*) FROM bots b WHERE b.user_id = u.id) AS bots_count
+               FROM users u LEFT JOIN user_internal_accounts a ON a.user_id = u.id
+               WHERE u.id = ?""",
+            (user_id,),
+        ).fetchone()
+    if not row:
+        raise LookupError("Пользователь не найден")
+    return user_row_to_dict(row)
+
+
+def installation_status(installation_id: str) -> dict:
+    """Публичный минимальный статус установки: регистрация и лицензия."""
+    inst_id = normalize_installation_id(installation_id)
+    if not inst_id:
+        raise ValueError("Укажите installation_id")
+    with connect() as conn:
+        row = conn.execute(
+            """SELECT u.*, COALESCE(a.balance_usd, 0) AS balance_usd,
+                      COALESCE(a.high_water_mark_usd, 0) AS hwm_usd,
+                      (SELECT COUNT(*) FROM bots b WHERE b.user_id = u.id) AS bots_count
+               FROM users u LEFT JOIN user_internal_accounts a ON a.user_id = u.id
+               WHERE u.installation_id = ? ORDER BY u.id DESC LIMIT 1""",
+            (inst_id,),
+        ).fetchone()
+    user = user_row_to_dict(row) if row else None
+    index = load_billing_index()
+    pro = _find_pro_user(index, user.get("telegram_id") if user else None, inst_id)
+    inst_list = []
+    if pro:
+        inst_list = index["installs_by_user"].get(pro["id"], [])
+    else:
+        inst = index["installs_by_inst"].get(inst_id)
+        if inst:
+            inst_list = [inst]
+    lic = _license_fields(pro, inst_list)
+    return {
+        "installation_id": inst_id,
+        "registered": bool(user),
+        "user": {
+            "telegram_id": user["telegram_id"],
+            "telegram_username": user["telegram_username"],
+            "first_name": user["first_name"],
+            "last_name": user["last_name"],
+            "status": user["status"],
+            "registered_at": user["created_at"],
+        } if user else None,
+        "license": {
+            "active": lic["active"],
+            "paid_until": lic["paid_until"],
+            "days_left": lic["days_left"],
+            "installation_bound": any(
+                i.get("installation_id") == inst_id and i.get("status") == "active"
+                for i in inst_list
+            ),
+        },
+    }
+
+
+_PRO_ADMIN_TOKEN_CACHE = {"value": None, "mtime": None}
+
+
+def pro_billing_admin_token() -> str:
+    env_token = os.environ.get("PRO_BILLING_ADMIN_TOKEN", "").strip()
+    if env_token:
+        return env_token
+    try:
+        mtime = os.path.getmtime(PRO_BILLING_ENV)
+    except OSError:
+        return ""
+    if (
+        _PRO_ADMIN_TOKEN_CACHE["value"] is not None
+        and _PRO_ADMIN_TOKEN_CACHE["mtime"] == mtime
+    ):
+        return _PRO_ADMIN_TOKEN_CACHE["value"]
+    value = ""
+    try:
+        with open(PRO_BILLING_ENV, "r", encoding="utf-8") as fh:
+            for line in fh:
+                s = line.strip()
+                if s.startswith("PRO_BILLING_ADMIN_TOKEN="):
+                    value = s.split("=", 1)[1].strip().strip('"').strip("'")
+                    break
+    except OSError:
+        value = ""
+    _PRO_ADMIN_TOKEN_CACHE["value"] = value
+    _PRO_ADMIN_TOKEN_CACHE["mtime"] = mtime
+    return value
+
+
+def pro_billing_request(method: str, path: str, body: dict | None = None,
+                        timeout: int = 15) -> tuple[int, dict]:
+    token = pro_billing_admin_token()
+    if not token:
+        raise RuntimeError("PRO_BILLING_ADMIN_TOKEN не настроен")
+    data = None
+    if method != "GET":
+        data = json.dumps(body or {}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{PRO_BILLING_URL}{path}",
+        data=data,
+        method=method,
+        headers={
+            "Content-Type": "application/json",
+            "X-Admin-Token": token,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            try:
+                return resp.status, json.loads(raw or "{}")
+            except json.JSONDecodeError:
+                return resp.status, {"raw": raw}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            payload = json.loads(raw or "{}")
+        except json.JSONDecodeError:
+            payload = {"error": raw}
+        return exc.code, payload
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"pro-billing недоступен: {exc}") from exc
+
+
+def ensure_billing_user(reg_user: dict) -> int:
+    """Возвращает id пользователя в billing.db, создавая запись при отсутствии."""
+    try:
+        tg_id = int(reg_user["telegram_id"])
+    except (TypeError, KeyError, ValueError):
+        raise ValueError("У пользователя нет Telegram ID — вход через Telegram не выполнен")
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    conn = billing_connect()
+    try:
+        row = conn.execute(
+            "SELECT id FROM users WHERE telegram_id = ?", (tg_id,)
+        ).fetchone()
+        if row:
+            return int(row["id"])
+        try:
+            cur = conn.execute(
+                """INSERT INTO users
+                       (telegram_id, username, first_name, last_name, photo_url, status,
+                        created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, 'active', ?, ?)""",
+                (
+                    tg_id,
+                    reg_user.get("telegram_username"),
+                    reg_user.get("first_name"),
+                    reg_user.get("last_name"),
+                    reg_user.get("photo_url"),
+                    now,
+                    now,
+                ),
+            )
+            conn.commit()
+            return int(cur.lastrowid)
+        except sqlite3.IntegrityError:
+            row = conn.execute(
+                "SELECT id FROM users WHERE telegram_id = ?", (tg_id,)
+            ).fetchone()
+            if row:
+                return int(row["id"])
+            raise
+    finally:
+        conn.close()
+
+
+def grant_user_license(user_id: int, days, note: str = "") -> dict:
+    msg_days = "Количество дней — целое число от 1 до 3650"
+    if isinstance(days, bool):
+        raise ValueError(msg_days)
+    try:
+        days_int = int(days)
+    except (TypeError, ValueError):
+        raise ValueError(msg_days)
+    if days_int < 1 or days_int > 3650:
+        raise ValueError(msg_days)
+    reg = _get_reg_user(user_id)
+    pro_id = ensure_billing_user(reg)
+    status, data = pro_billing_request(
+        "POST",
+        f"/admin/users/{pro_id}/grant",
+        {"days": days_int, "note": (note or "").strip()[:200]},
+    )
+    if status != 200 or not data.get("ok"):
+        msg = data.get("message") or data.get("error") or f"pro-billing HTTP {status}"
+        raise RuntimeError(f"Не удалось выдать лицензию: {msg}")
+    index = load_billing_index()
+    updated = attach_license(_get_reg_user(user_id), index)
+    return {"ok": True, "user": updated, "license": updated["license"]}
+
+
+def unbind_user_license(user_id: int) -> dict:
+    reg = _get_reg_user(user_id)
+    index = load_billing_index()
+    pro = _find_pro_user(index, reg.get("telegram_id"), reg.get("installation_id"))
+    if not pro:
+        raise LookupError("У пользователя ещё нет аккаунта в PRO-биллинге")
+    status, data = pro_billing_request(
+        "POST", f"/admin/users/{pro['id']}/unbind-license", {}
+    )
+    if status == 404:
+        raise LookupError("Нет активной привязанной установки")
+    if status != 200 or not data.get("ok"):
+        msg = data.get("message") or data.get("error") or f"pro-billing HTTP {status}"
+        raise RuntimeError(f"Не удалось отвязать лицензию: {msg}")
+    index = load_billing_index()
+    updated = attach_license(_get_reg_user(user_id), index)
+    return {"ok": True, "user": updated, "license": updated["license"]}
+
+
+def set_user_gift(user_id: int, amount_usd, note: str = "") -> dict:
+    msg_amount = "Сумма — целое число долларов от 0 до 3650"
+    if isinstance(amount_usd, bool) or amount_usd is None:
+        raise ValueError(msg_amount)
+    if isinstance(amount_usd, float):
+        if not amount_usd.is_integer():
+            raise ValueError(msg_amount)
+        amount_usd = int(amount_usd)
+    try:
+        amount = int(str(amount_usd).strip()) if isinstance(amount_usd, str) else int(amount_usd)
+    except (TypeError, ValueError):
+        raise ValueError(msg_amount)
+    if amount < 0 or amount > 3650:
+        raise ValueError(msg_amount)
+    reg = _get_reg_user(user_id)
+    pro_id = ensure_billing_user(reg)
+    status, data = pro_billing_request(
+        "POST",
+        f"/admin/users/{pro_id}/gift",
+        {"amount_usd": amount, "note": (note or "").strip()[:200]},
+    )
+    if status != 200 or not data.get("ok"):
+        msg = data.get("message") or data.get("error") or f"pro-billing HTTP {status}"
+        raise RuntimeError(f"Не удалось назначить подаренную оплату: {msg}")
+    index = load_billing_index()
+    updated = attach_license(_get_reg_user(user_id), index)
+    return {"ok": True, "user": updated, "license": updated["license"]}
+
+
 # ───────────────────────────── HTTP-слой ─────────────────────────────
 
 class Handler(BaseHTTPRequestHandler):
@@ -753,7 +1278,34 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, x-admin-token, Authorization")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "Content-Type, x-admin-token, X-Registration-Admin, Authorization",
+        )
+
+    def _is_admin(self) -> bool:
+        token = registration_admin_token()
+        if token:
+            got = (self.headers.get("X-Registration-Admin") or "").strip()
+            if got and hmac.compare_digest(got, token):
+                return True
+        cookies = _parse_cookies(self.headers.get("Cookie"))
+        return _valid_settings_session(cookies.get("settings_session"))
+
+    def _require_admin(self) -> bool:
+        if not admin_configured():
+            self._json(503, {
+                "error": "Админ-доступ сервиса регистрации не настроен",
+                "code": "admin_not_configured",
+            })
+            return False
+        if not self._is_admin():
+            self._json(401, {
+                "error": "Требуется вход в настройки",
+                "code": "admin_auth_required",
+            })
+            return False
+        return True
 
     def _json(self, code: int, payload) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -813,7 +1365,20 @@ class Handler(BaseHTTPRequestHandler):
                     "platform": "OSDAL Scalper",
                 })
 
+            if path == "/registration/status":
+                qs = parse_qs(parsed.query)
+                raw_inst = (qs.get("installation_id") or qs.get("install") or [""])[0]
+                try:
+                    inst_id = normalize_installation_id(raw_inst)
+                except ValueError as exc:
+                    return self._json(400, {"error": str(exc)})
+                if not inst_id:
+                    return self._json(400, {"error": "Укажите installation_id"})
+                return self._json(200, installation_status(inst_id))
+
             if path == "/registration/settings":
+                if not self._require_admin():
+                    return
                 return self._json(200, {"default_gift_usd": get_default_gift()})
 
             # Ключи Binance: ?slug=<username|tgID|userID>&tg=<telegram_id>
@@ -827,8 +1392,8 @@ class Handler(BaseHTTPRequestHandler):
                 profile = get_profile(slug) if slug else None
                 if not profile:
                     return self._json(404, {"error": "Пользователь не найден"})
-                # Подтверждение: либо Telegram ID из виджета, либо Basic auth админки.
-                is_admin = self.headers.get("Authorization", "").startswith("Basic ")
+                # Подтверждение: либо Telegram ID из виджета, либо админ-доступ.
+                is_admin = self._is_admin()
                 if not is_admin and (not tg or str(tg) != str(profile.get("telegram_id"))):
                     return self._json(403, {"error": "Нужно подтверждение Telegram"})
                 with connect() as conn:
@@ -847,11 +1412,18 @@ class Handler(BaseHTTPRequestHandler):
                 })
 
             if path == "/registration/stats":
+                if not self._require_admin():
+                    return
                 return self._json(200, stats())
 
             if path == "/registration/users":
+                if not self._require_admin():
+                    return
                 qs = parse_qs(parsed.query)
-                limit = min(int(qs.get("limit", ["500"])[0]), 2000)
+                try:
+                    limit = min(int(qs.get("limit", ["500"])[0]), 2000)
+                except (TypeError, ValueError):
+                    limit = 500
                 return self._json(200, {"users": list_users(limit)})
 
             # публичный профиль (JSON)
@@ -920,7 +1492,7 @@ class Handler(BaseHTTPRequestHandler):
                         "SELECT telegram_id FROM users WHERE notes LIKE ?",
                         (f"%client_id={client_id}%",),
                     ).fetchone()
-                is_admin = self.headers.get("Authorization", "").startswith("Basic ")
+                is_admin = self._is_admin()
                 if not is_admin and (not prow or not tg or str(tg) != str(prow["telegram_id"])):
                     return self._json(403, {"error": "Нужно подтверждение Telegram"})
                 try:
@@ -960,6 +1532,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, **result})
 
             if path == "/registration/notify":
+                if not self._require_admin():
+                    return
                 body = self._read_json()
                 tg_id = body.get("telegram_id")
                 text = (body.get("text") or "").strip()
@@ -969,12 +1543,64 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200 if ok else 400, {"ok": ok, "status": status})
 
             if path == "/registration/broadcast":
+                if not self._require_admin():
+                    return
                 body = self._read_json()
                 text = (body.get("text") or "").strip()
                 if not text:
                     return self._json(400, {"error": "Нужен text"})
                 result = notify_all(text)
                 return self._json(200, {"ok": True, **result})
+
+            parts = path.split("/")
+            if (
+                len(parts) == 6
+                and parts[1] == "registration"
+                and parts[2] == "users"
+                and parts[4] == "license"
+                and parts[5] in ("grant", "unbind", "gift")
+            ):
+                if not self._require_admin():
+                    return
+                try:
+                    uid = int(parts[3])
+                except ValueError:
+                    return self._json(400, {"error": "Некорректный id пользователя"})
+                if parts[5] == "grant":
+                    body = self._read_json()
+                    try:
+                        res = grant_user_license(
+                            uid, body.get("days", 0), str(body.get("note") or "")
+                        )
+                    except ValueError as exc:
+                        return self._json(400, {"error": str(exc)})
+                    except LookupError as exc:
+                        return self._json(404, {"error": str(exc)})
+                    except RuntimeError as exc:
+                        return self._json(502, {"error": str(exc)})
+                    return self._json(200, res)
+                if parts[5] == "gift":
+                    body = self._read_json()
+                    try:
+                        res = set_user_gift(
+                            uid,
+                            body.get("amount_usd", 0),
+                            str(body.get("note") or ""),
+                        )
+                    except ValueError as exc:
+                        return self._json(400, {"error": str(exc)})
+                    except LookupError as exc:
+                        return self._json(404, {"error": str(exc)})
+                    except RuntimeError as exc:
+                        return self._json(502, {"error": str(exc)})
+                    return self._json(200, res)
+                try:
+                    res = unbind_user_license(uid)
+                except LookupError as exc:
+                    return self._json(404, {"error": str(exc)})
+                except RuntimeError as exc:
+                    return self._json(502, {"error": str(exc)})
+                return self._json(200, res)
 
             return self._json(404, {"error": "not found"})
         except Exception as exc:  # noqa: BLE001
@@ -996,7 +1622,7 @@ class Handler(BaseHTTPRequestHandler):
                         "SELECT telegram_id FROM users WHERE notes LIKE ?",
                         (f"%client_id={client_id}%",),
                     ).fetchone()
-                is_admin = self.headers.get("Authorization", "").startswith("Basic ")
+                is_admin = self._is_admin()
                 if not is_admin and (not prow or not tg or str(tg) != str(prow["telegram_id"])):
                     return self._json(403, {"error": "Нужно подтверждение Telegram"})
                 delete_client_key(client_id)
@@ -1004,6 +1630,8 @@ class Handler(BaseHTTPRequestHandler):
 
             parts = path.split("/")
             if len(parts) == 4 and parts[1] == "registration" and parts[2] == "users":
+                if not self._require_admin():
+                    return
                 try:
                     res = delete_user(int(parts[3]))
                 except LookupError as exc:
@@ -1020,6 +1648,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path.rstrip("/") or "/"
         try:
             if path == "/registration/settings":
+                if not self._require_admin():
+                    return
                 body = self._read_json()
                 try:
                     gift = set_default_gift(body.get("default_gift_usd", 0))
@@ -1029,6 +1659,8 @@ class Handler(BaseHTTPRequestHandler):
 
             parts = path.split("/")
             if len(parts) == 4 and parts[1] == "registration" and parts[2] == "users":
+                if not self._require_admin():
+                    return
                 body = self._read_json()
                 try:
                     res = update_user_status(int(parts[3]), str(body.get("status") or ""))

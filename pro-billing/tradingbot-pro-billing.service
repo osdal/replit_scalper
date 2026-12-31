@@ -1,0 +1,21 @@
+[Unit]
+Description=OSDAL AI Chart — PRO billing and access service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/trading-bot/pro-billing
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=/opt/trading-bot/pro-billing/.env
+ExecStart=/usr/bin/python3 /opt/trading-bot/pro-billing/app.py
+Restart=always
+RestartSec=3
+StandardOutput=append:/opt/trading-bot/logs/pro-billing.log
+StandardError=append:/opt/trading-bot/logs/pro-billing.log
+
+[Install]
+WantedBy=multi-user.target

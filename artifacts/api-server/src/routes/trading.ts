@@ -708,11 +708,11 @@ router.post('/global-limits', async (req, res) => {
   try {
     const max_positions = Number(req.body?.max_positions);
     const max_positions_with_expired = Number(req.body?.max_positions_with_expired);
-    if (!Number.isFinite(max_positions) || max_positions < 0 || max_positions > 50) {
-      return res.status(400).json({ error: 'max_positions: 0-50' });
+    if (!Number.isFinite(max_positions) || max_positions < 0 || max_positions > 200) {
+      return res.status(400).json({ error: 'max_positions: 0-200' });
     }
-    if (!Number.isFinite(max_positions_with_expired) || max_positions_with_expired < 0 || max_positions_with_expired > 50) {
-      return res.status(400).json({ error: 'max_positions_with_expired: 0-50' });
+    if (!Number.isFinite(max_positions_with_expired) || max_positions_with_expired < 0 || max_positions_with_expired > 200) {
+      return res.status(400).json({ error: 'max_positions_with_expired: 0-200' });
     }
     const current = readGlobalLimits();
     let lossPct = current.max_position_loss_pct;

@@ -3,6 +3,7 @@ import OptimizerTab from "./OptimizerTab";
 import RecoveryTab from "./RecoveryTab";
 import RecommendationsTab from "./RecommendationsTab";
 import ManualTradeDialog from "./ManualTradeDialog";
+import TrendTab from "./TrendTab";
 import LivePanel from "./LivePanel";
 import OpsControl from "./OpsControl";
 import { fmtKyiv, fmtKyivTime } from "./lib/kyivTime";
@@ -98,6 +99,9 @@ interface Trade {
   entry_price: number;
   exit_price: number | null;
   qty: number;
+  sl_price?: number | null;
+  tp1_price?: number | null;
+  tp2_price?: number | null;
   pnl: number | null;
   exit_reason: string | null;
   entry_time: string;
@@ -767,7 +771,7 @@ function grossPnl(t: Trade): number | null {
 //   2) «Отправить» — execute: реальный MARKET + переустановка TP/backstop.
 // Пока не нажали «Пересчитать», отправить нельзя — так исключаем слепую
 // операцию с объёмом, который пользователь не видел в новых уровнях.
-function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => void }) {
+function ScaleVolumeModal({ trade, bots, onClose }: { trade: Trade; bots: Bot[]; onClose: () => void }) {
   const [amount, setAmount] = useState("");
   const [mode, setMode] = useState<"add" | "reduce">("add");
   const [preview, setPreview] = useState<ScaleResult | null>(null);
@@ -778,10 +782,17 @@ function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => voi
   const amountNum = Number(amount);
   const amountValid = Number.isFinite(amountNum) && amountNum > 0;
   const isReduce = mode === "reduce";
+  // Команду объёма исполняет процесс бота через data/scale_cmd; если бот
+  // остановлен, сервис ждёт ответ 30 с и отдаёт «бот не ответил». Отказываем
+  // сразу на фронте. Блокируем только когда статус бота точно известен.
+  const symbolBots = bots.filter((b) => b.symbol === trade.symbol && b.mode === trade.mode);
+  const botStopped = symbolBots.length > 0 && symbolBots.every((b) => !b.is_running);
+  const stoppedMsg = "Бот остановлен — команду объёма некому исполнить. Запустите бота и повторите.";
 
   const resetCalc = () => { setPreview(null); setDone(null); setError(null); };
 
   async function handlePreview() {
+    if (botStopped) { setError(stoppedMsg); return; }
     if (!amountValid) { setError("Введите сумму больше 0"); return; }
     setBusy("preview"); setError(null); setPreview(null); setDone(null);
     try {
@@ -798,6 +809,7 @@ function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => voi
   }
 
   async function handleExecute() {
+    if (botStopped) { setError(stoppedMsg); return; }
     if (!preview || !amountValid) return;
     setBusy("execute"); setError(null);
     try {
@@ -897,6 +909,11 @@ function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => voi
               Сначала «Пересчитать» — увидите новые SL/TP и расстояние до цены. Кнопка отправки появится только после расчёта.
               {isReduce && " Остаток позиции должен остаться больше 0."}
             </p>
+            {botStopped && (
+              <div className="rounded-md border border-amber-700/50 bg-amber-900/20 px-3 py-2 text-xs text-amber-200">
+                {stoppedMsg}
+              </div>
+            )}
           </div>
 
           {error && (
@@ -975,7 +992,7 @@ function ScaleVolumeModal({ trade, onClose }: { trade: Trade; onClose: () => voi
   );
 }
 
-function TradesTable({ trades, onOpenManual }: { trades: Trade[]; onOpenManual?: (symbol: string) => void }) {
+function TradesTable({ trades, bots, onOpenManual }: { trades: Trade[]; bots: Bot[]; onOpenManual?: (symbol: string) => void }) {
   const isManualOrder = (t: Trade) => String(t.preset ?? "").trim().toLowerCase() === "manual";
   const sumPnl = trades.reduce((acc, t) => acc + (t.pnl ?? 0), 0);
   const sumCommission = trades.reduce((acc, t) => acc + (t.commission ?? 0), 0);
@@ -1016,17 +1033,17 @@ function TradesTable({ trades, onOpenManual }: { trades: Trade[]; onOpenManual?:
         <span>SL {slCount}</span>
       </div>
       <div className="overflow-auto rounded-lg border border-zinc-800">
-        <Table className="min-w-[1230px]">
+        <Table className="min-w-[1450px]">
           <TableHeader>
             <TableRow className="border-zinc-800 hover:bg-transparent">
-              {["Symbol", "Dir", "Entry", "Exit", "Qty", "Size $", "Gross", "Fees", "Net", "Leg", "Cycle", "Legs", "Reason", "Mode", "Тип", "Open (Киев)", "Close (Киев)", "Действие"].map((h) => (
+              {["Symbol", "Dir", "Entry", "Exit", "Qty", "Size $", "SL", "TP1", "TP2", "Gross", "Fees", "Net", "Leg", "Cycle", "Legs", "Reason", "Mode", "Тип", "Open (Киев)", "Close (Киев)", "Действие"].map((h) => (
                 <TableHead key={h} className="text-zinc-400 text-xs" title={h === "Size $" ? "Стоимость позиции: количество × цена входа" : h === "Тип" ? "Ручной ордер (preset=manual) или автоматический сигнал" : undefined}>{h}</TableHead>
               ))}
             </TableRow>
           </TableHeader>
           <TableBody>
             {trades.length === 0 && (
-              <TableRow><TableCell colSpan={18} className="text-center text-zinc-500 py-8">No trades</TableCell></TableRow>
+              <TableRow><TableCell colSpan={21} className="text-center text-zinc-500 py-8">No trades</TableCell></TableRow>
             )}
             {trades.map((t) => {
               const gross = grossPnl(t);
@@ -1059,6 +1076,15 @@ function TradesTable({ trades, onOpenManual }: { trades: Trade[]; onOpenManual?:
                 <TableCell className="font-mono text-sm text-zinc-300" title="количество × цена входа">
                   {t.qty != null && t.entry_price != null ? `$${fmt(t.qty * t.entry_price, 2)}` : "—"}
                 </TableCell>
+                <TableCell className={`font-mono text-sm ${t.sl_price != null ? "text-red-400" : "text-zinc-600"}`} title="Стоп-лосс (SL)">
+                  {t.sl_price != null ? fmtPrice(t.sl_price) : "—"}
+                </TableCell>
+                <TableCell className={`font-mono text-sm ${t.tp1_price != null ? "text-green-400" : "text-zinc-600"}`} title="Тейк-профит 1 (TP1)">
+                  {t.tp1_price != null ? fmtPrice(t.tp1_price) : "—"}
+                </TableCell>
+                <TableCell className={`font-mono text-sm ${t.tp2_price != null ? "text-green-400" : "text-zinc-600"}`} title="Тейк-профит 2 (TP2)">
+                  {t.tp2_price != null ? fmtPrice(t.tp2_price) : "—"}
+                </TableCell>
                 <TableCell className={`font-mono text-sm font-semibold ${gross == null ? "" : grossBe ? "text-zinc-400" : gross >= 0 ? "text-green-400" : "text-red-400"}`}>
                   {gross == null ? "—" : (
                     <>
@@ -1082,7 +1108,7 @@ function TradesTable({ trades, onOpenManual }: { trades: Trade[]; onOpenManual?:
                     </>
                   )}
                 </TableCell>
-                <TableCell className={`font-mono text-sm ${legPnl == null ? "text-zinc-600" : legPnl >= 0 ? "text-green-400" : "text-red-400"}`} title="PnL последней ноги цикла">
+                <TableCell className={`font-mono text-sm ${legPnl == null ? "text-zinc-600" : legPnl >= 0 ? "text-green-400" : "text-red-400"}`} title="PnL последней ноги цикла: у открытой ноги — текущий плавающий, у закрытой — реализованный">
                   {legPnl == null ? "—" : `${legPnl >= 0 ? "+" : ""}${fmt(legPnl, 4)}`}
                 </TableCell>
                 <TableCell className={`font-mono text-sm ${cyclePnl == null ? "text-zinc-600" : cyclePnl >= 0 ? "text-green-400" : "text-red-400"}`} title="Итог цикла на текущий момент: реализованные ноги + текущий PnL живой позиции. По этой цифре решаем, закрывать ли зависшую позицию вручную.">
@@ -1169,7 +1195,7 @@ function TradesTable({ trades, onOpenManual }: { trades: Trade[]; onOpenManual?:
         </Table>
       </div>
       {scaleTrade && (
-        <ScaleVolumeModal trade={scaleTrade} onClose={() => setScaleTrade(null)} />
+        <ScaleVolumeModal trade={scaleTrade} bots={bots} onClose={() => setScaleTrade(null)} />
       )}
     </div>
   );
@@ -1480,10 +1506,10 @@ export default function Dashboard() {
       setFleetMode(st);
       setNotice(
         mode === "auto"
-          ? "Авто-режим включён: боты с рейтингом 95–100 запускаются, ниже 95 — мягкая остановка."
+          ? "Авто-режим включён: боты запускаются и мягко останавливаются по trend-снимку (тренд 4h + риск разворота)."
           : mode === "manual"
             ? "Ручной режим включён: автоматические входы бота и relay остановлены. Доступны только разовые ручные заявки из диалога по символу."
-            : "Полуавтоматический режим включён: обычные входы бота по сигналам работают, автоматика флота выключена.",
+            : "Полуавтоматический режим включён: обычные входы бота по сигналам работают, автоматика флота по тренду выключена.",
       );
     } catch (e) {
       setNotice(`Не удалось переключить режим: ${String(e)}`);
@@ -2384,17 +2410,17 @@ export default function Dashboard() {
             </div>
             <div className="mt-1 text-lg font-bold text-white sm:text-xl">
               {fleetMode?.mode === "auto"
-                ? "Авто: рейтинг управляет флотом"
+                ? "Авто: тренд управляет флотом"
                 : fleetMode?.mode === "manual"
                   ? "Ручной: только разовые ручные входы"
                   : "Полуавтоматический: обычные входы ботов"}
             </div>
             <p className="mt-0.5 max-w-2xl text-xs text-zinc-400 sm:text-sm">
               {fleetMode?.mode === "auto"
-                ? "Бот с рейтингом 95–100 запускается автоматически. Работающий бот с рейтингом ниже 95 (или без рейтинга) мягко останавливается и снова стартует, когда рейтинг вернётся."
+                ? "Бот запускается при сильном тренде 4h (STRONG_UP/STRONG_DOWN, |score| ≥ 50, strength ≥ 40, reversal < 60). Работающий бот мягко останавливается при FLAT/NO_TRADE/WATCH_REVERSAL, |score| < 20 или reversal ≥ 60. При устаревшем или недоступном снимке старты и стопы пропускаются, открытые позиции восстанавливаются."
                 : fleetMode?.mode === "manual"
                   ? "Автоматические входы ботов по сигналам и relay-входы отключены. Вход возможен только явной разовой заявкой из диалога по клику на символ (карточка бота, «Рекомендации», таблица сделок). TP1 закрывает 100% позиции, после закрытия вход не повторяется; после SL работает обычная reverse-цепочка, expiry и min-profit логика."
-                  : "Прежний ручной режим: боты торгуют по своим сигналам, автоматика флота не запускает и не останавливает ботов."}
+                  : "Прежний ручной режим: боты торгуют по своим сигналам, автоматика флота по trend-снимку не запускает и не останавливает ботов."}
             </p>
             <p className="mt-1 truncate text-[11px] text-zinc-500">
               {fleetMode?.last_tick_at
@@ -2453,7 +2479,7 @@ export default function Dashboard() {
                 <Zap className="h-4 w-4 sm:h-5 sm:w-5" /> Авто
               </span>
               <span className={`text-[11px] ${fleetMode?.mode === "auto" ? "text-emerald-900" : "text-emerald-400/80"}`}>
-                Рейтинг 95–100
+                Trend-модуль 4h
               </span>
             </button>
           </div>
@@ -2820,6 +2846,9 @@ export default function Dashboard() {
               <TabsTrigger value="recommendations" className="shrink-0 px-2 text-xs data-[state=active]:bg-zinc-700 sm:px-3 sm:text-sm">
                 <Sparkles className="w-4 h-4 mr-1.5" />Рекомендации
               </TabsTrigger>
+              <TabsTrigger value="trend" className="shrink-0 px-2 text-xs data-[state=active]:bg-zinc-700 sm:px-3 sm:text-sm">
+                <Activity className="w-4 h-4 mr-1.5" />Тренд
+              </TabsTrigger>
               <TabsTrigger value="ops" className="shrink-0 px-2 text-xs data-[state=active]:bg-zinc-700 sm:px-3 sm:text-sm">
                 <ShieldCheck className="w-4 h-4 mr-1.5" />Контроль
               </TabsTrigger>
@@ -2925,7 +2954,7 @@ export default function Dashboard() {
                   )}
                 </CardContent>
               </Card>
-              <TradesTable trades={filteredTrades} onOpenManual={setManualSymbol} />
+              <TradesTable trades={filteredTrades} bots={bots} onOpenManual={setManualSymbol} />
             </TabsContent>
 
             {IS_LIVE && (
@@ -3589,6 +3618,9 @@ export default function Dashboard() {
                 onChanged={() => refreshBots()}
                 onOpenManual={setManualSymbol}
               />
+            </TabsContent>
+            <TabsContent value="trend" className="mt-4">
+              <TrendTab bots={bots} />
             </TabsContent>
             <TabsContent value="ops" className="mt-4">
               <OpsControl />
