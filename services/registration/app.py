@@ -15,6 +15,7 @@
 import base64
 import hashlib
 import hmac
+import html
 import json
 import math
 import os
@@ -49,7 +50,13 @@ PRO_BILLING_ENV = os.environ.get(
     "PRO_BILLING_ENV", os.path.join(BASE_DIR, "pro-billing", ".env")
 )
 PRO_BILLING_URL = os.environ.get("PRO_BILLING_URL", "http://127.0.0.1:5110").rstrip("/")
+SUPPORT_CONFIG_PATH = os.environ.get(
+    "SUPPORT_CONFIG", os.path.join(BASE_DIR, "data", "support_config.json")
+)
 INSTALLATION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
+SUPPORT_MAX_LEN = 2000
+SUPPORT_RATE_LIMIT = 10
+SUPPORT_RATE_WINDOW_SEC = 600
 
 # Свежесть подписи Telegram (секунды). 1 сутки — с запасом на смену часового пояса.
 MAX_AUTH_AGE_SEC = 24 * 60 * 60
@@ -117,6 +124,25 @@ def ensure_schema() -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_users_installation_id "
             "ON users(installation_id) WHERE installation_id IS NOT NULL"
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS support_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                installation_id TEXT,
+                telegram_id INTEGER,
+                direction TEXT NOT NULL,
+                message TEXT NOT NULL,
+                telegram_delivered INTEGER NOT NULL DEFAULT 0,
+                telegram_error TEXT,
+                admin_read_at TEXT,
+                client_read_at TEXT,
+                created_at TEXT NOT NULL
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_support_messages_user "
+            "ON support_messages(user_id, id)"
         )
         conn.commit()
 
@@ -716,6 +742,7 @@ def delete_user(user_id: int) -> dict:
             if client_row:
                 client_id = int(client_row["id"])
 
+        conn.execute("DELETE FROM support_messages WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM user_internal_accounts WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM internal_transactions WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
@@ -1265,6 +1292,358 @@ def set_user_gift(user_id: int, amount_usd, note: str = "") -> dict:
     return {"ok": True, "user": updated, "license": updated["license"]}
 
 
+# ─────────────────────── Связь клиент ↔ администратор через бота ──────────────
+
+def parse_support_chat_id(raw) -> int | None:
+    s = str(raw if raw is not None else "").strip()
+    if not s:
+        return None
+    if not re.fullmatch(r"-?\d{4,20}", s):
+        raise ValueError("chat_id должен быть числом (например, 123456789)")
+    val = int(s)
+    if val == 0:
+        return None
+    return val
+
+
+def _read_support_config_file() -> dict:
+    try:
+        with open(SUPPORT_CONFIG_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:  # noqa: BLE001
+        print(f"[WARN] не удалось прочитать {SUPPORT_CONFIG_PATH}: {exc}", flush=True)
+        return {}
+
+
+def support_admin_chat_id() -> tuple[int | None, str]:
+    env_raw = (os.environ.get("SUPPORT_ADMIN_CHAT_ID") or "").strip()
+    if env_raw:
+        try:
+            return parse_support_chat_id(env_raw), "env"
+        except ValueError:
+            pass
+    cfg = _read_support_config_file()
+    raw = cfg.get("admin_chat_id")
+    if raw in (None, ""):
+        return None, "none"
+    try:
+        return parse_support_chat_id(raw), "file"
+    except ValueError:
+        return None, "invalid"
+
+
+def save_support_config(admin_chat_id: int | None) -> None:
+    cfg = _read_support_config_file()
+    if admin_chat_id is None:
+        cfg.pop("admin_chat_id", None)
+    else:
+        cfg["admin_chat_id"] = int(admin_chat_id)
+    os.makedirs(os.path.dirname(SUPPORT_CONFIG_PATH), exist_ok=True)
+    tmp = SUPPORT_CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, SUPPORT_CONFIG_PATH)
+
+
+def support_settings_view() -> dict:
+    chat_id, source = support_admin_chat_id()
+    cfg = load_config()
+    return {
+        "admin_chat_id": str(chat_id) if chat_id else "",
+        "configured": bool(chat_id),
+        "source": source,
+        "env_override": source == "env",
+        "bot_username": cfg["bot_username"],
+        "bot_ready": bool(cfg["bot_token"] and cfg["bot_username"]),
+    }
+
+
+def _support_send_telegram(chat_id: int, text: str) -> tuple[bool, str | None]:
+    cfg = load_config()
+    token = cfg["bot_token"]
+    if not token:
+        return False, "bot_not_configured"
+    ok, _, code, desc = telegram_api(token, "sendMessage", {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    })
+    if ok:
+        return True, None
+    if code == 403 or "blocked" in (desc or "").lower():
+        return False, "bot_blocked"
+    return False, f"telegram_error:{code or 0}:{(desc or '')[:160]}"
+
+
+def _support_clean_text(raw) -> str:
+    text = str(raw if raw is not None else "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        raise ValueError("Введите сообщение")
+    if len(text) > SUPPORT_MAX_LEN:
+        raise ValueError(f"Сообщение слишком длинное (максимум {SUPPORT_MAX_LEN} символов)")
+    return text
+
+
+def _support_user_min(user) -> dict:
+    keys = user.keys()
+    return {
+        "id": user["id"],
+        "telegram_id": user["telegram_id"],
+        "telegram_username": user["telegram_username"],
+        "first_name": user["first_name"],
+        "last_name": user["last_name"],
+        "status": user["status"],
+        "installation_id": user["installation_id"] if "installation_id" in keys else None,
+    }
+
+
+def _support_message_dict(row) -> dict:
+    return {
+        "id": row["id"],
+        "direction": row["direction"],
+        "message": row["message"],
+        "created_at": row["created_at"],
+        "telegram_delivered": bool(row["telegram_delivered"]),
+        "telegram_error": row["telegram_error"],
+        "admin_read": bool(row["admin_read_at"]),
+        "client_read": bool(row["client_read_at"]),
+    }
+
+
+def _support_user_by_installation(installation_id_raw):
+    inst_id = normalize_installation_id(installation_id_raw)
+    if not inst_id:
+        raise ValueError("Укажите installation_id")
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM users WHERE installation_id = ?", (inst_id,)
+        ).fetchone()
+    if not row:
+        raise PermissionError("registration_required")
+    if (row["status"] or "") != "active":
+        raise PermissionError("account_blocked")
+    return row
+
+
+def _support_thread_payload(user_id: int, mark_client_read: bool = False,
+                            mark_admin_read: bool = False) -> dict:
+    now = utc_now()
+    with connect() as conn:
+        user = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not user:
+            raise LookupError("Пользователь не найден")
+        if mark_client_read:
+            conn.execute(
+                "UPDATE support_messages SET client_read_at = ? "
+                "WHERE user_id = ? AND direction = 'admin' AND client_read_at IS NULL",
+                (now, user_id),
+            )
+        if mark_admin_read:
+            conn.execute(
+                "UPDATE support_messages SET admin_read_at = ? "
+                "WHERE user_id = ? AND direction = 'client' AND admin_read_at IS NULL",
+                (now, user_id),
+            )
+        conn.commit()
+        rows = conn.execute(
+            """SELECT * FROM (
+                   SELECT * FROM support_messages WHERE user_id = ?
+                   ORDER BY id DESC LIMIT 300
+               ) ORDER BY id ASC""",
+            (user_id,),
+        ).fetchall()
+        unread_admin = conn.execute(
+            "SELECT COUNT(*) FROM support_messages "
+            "WHERE user_id = ? AND direction = 'client' AND admin_read_at IS NULL",
+            (user_id,),
+        ).fetchone()[0]
+        unread_client = conn.execute(
+            "SELECT COUNT(*) FROM support_messages "
+            "WHERE user_id = ? AND direction = 'admin' AND client_read_at IS NULL",
+            (user_id,),
+        ).fetchone()[0]
+    user_dict = _support_user_min(user)
+    user_dict["profile_slug"] = user["telegram_username"] or ("tg" + str(user["id"]))
+    return {
+        "user": user_dict,
+        "messages": [_support_message_dict(r) for r in rows],
+        "unread_admin": int(unread_admin),
+        "unread_client": int(unread_client),
+    }
+
+
+def support_client_thread(installation_id_raw, mark_read: bool = False) -> dict:
+    user = _support_user_by_installation(installation_id_raw)
+    data = _support_thread_payload(int(user["id"]), mark_client_read=mark_read)
+    return {"ok": True, **data}
+
+
+def support_client_send(installation_id_raw, raw_text) -> dict:
+    user = _support_user_by_installation(installation_id_raw)
+    text = _support_clean_text(raw_text)
+    user_id = int(user["id"])
+    inst_id = user["installation_id"]
+    tg_id = user["telegram_id"]
+    if not tg_id:
+        raise PermissionError("registration_required")
+
+    cutoff = datetime.now(timezone.utc).timestamp() - SUPPORT_RATE_WINDOW_SEC
+    cutoff_iso = datetime.fromtimestamp(cutoff, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    with connect() as conn:
+        recent = conn.execute(
+            "SELECT COUNT(*) FROM support_messages "
+            "WHERE user_id = ? AND direction = 'client' AND created_at >= ?",
+            (user_id, cutoff_iso),
+        ).fetchone()[0]
+    if recent >= SUPPORT_RATE_LIMIT:
+        raise RuntimeError("rate_limited")
+
+    now = utc_now()
+    with connect() as conn:
+        cur = conn.execute(
+            """INSERT INTO support_messages
+                   (user_id, installation_id, telegram_id, direction, message, created_at)
+               VALUES (?, ?, ?, 'client', ?, ?)""",
+            (user_id, inst_id, tg_id, text, now),
+        )
+        msg_id = int(cur.lastrowid)
+        conn.commit()
+
+    delivered = False
+    err = None
+    admin_chat, _src = support_admin_chat_id()
+    if not admin_chat:
+        err = "admin_chat_not_configured"
+    else:
+        uname = (user["telegram_username"] or "").strip()
+        full_name = " ".join(
+            p for p in [(user["first_name"] or "").strip(), (user["last_name"] or "").strip()] if p
+        )
+        label = f"@{html.escape(uname)}" if uname else f"tg{int(tg_id)}"
+        who = label + (f" · {html.escape(full_name)}" if full_name else "")
+        admin_text = (
+            "💬 <b>Сообщение от клиента</b>\n"
+            f"{who} · tg<code>{int(tg_id)}</code>\n"
+            f"Установка: <code>{html.escape(str(inst_id or ''))}</code>\n\n"
+            f"{html.escape(text)}\n\n"
+            "<i>Ответьте в дашборде: /users → Сообщения</i>"
+        )
+        ok, send_err = _support_send_telegram(int(admin_chat), admin_text)
+        delivered = ok
+        err = send_err
+        with connect() as conn:
+            conn.execute(
+                "UPDATE support_messages SET telegram_delivered = ?, telegram_error = ? WHERE id = ?",
+                (1 if delivered else 0, err, msg_id),
+            )
+            conn.commit()
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM support_messages WHERE id = ?", (msg_id,)).fetchone()
+    return {
+        "ok": True,
+        "message": _support_message_dict(row),
+        "delivered_to_admin": delivered,
+        "delivery_error": err,
+    }
+
+
+def support_threads() -> list:
+    with connect() as conn:
+        rows = conn.execute(
+            """SELECT m.user_id, MAX(m.id) AS last_id,
+                      SUM(CASE WHEN m.direction = 'client' AND m.admin_read_at IS NULL
+                               THEN 1 ELSE 0 END) AS unread
+               FROM support_messages m
+               GROUP BY m.user_id
+               ORDER BY last_id DESC"""
+        ).fetchall()
+        out = []
+        for r in rows:
+            user = conn.execute("SELECT * FROM users WHERE id = ?", (r["user_id"],)).fetchone()
+            if not user:
+                continue
+            last = conn.execute(
+                "SELECT * FROM support_messages WHERE id = ?", (r["last_id"],)
+            ).fetchone()
+            item = _support_user_min(user)
+            item["user_id"] = int(user["id"])
+            item["profile_slug"] = user["telegram_username"] or ("tg" + str(user["id"]))
+            item["unread"] = int(r["unread"] or 0)
+            item["last_message"] = _support_message_dict(last) if last else None
+            out.append(item)
+    return out
+
+
+def support_admin_thread(user_id: int) -> dict:
+    with connect() as conn:
+        user = conn.execute("SELECT id FROM users WHERE id = ?", (user_id,)).fetchone()
+    if not user:
+        raise LookupError("Пользователь не найден")
+    data = _support_thread_payload(user_id, mark_admin_read=True)
+    return {"ok": True, **data}
+
+
+def support_admin_reply(user_id: int, raw_text) -> dict:
+    text = _support_clean_text(raw_text)
+    with connect() as conn:
+        user = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    if not user:
+        raise LookupError("Пользователь не найден")
+    if (user["status"] or "") != "active":
+        raise ValueError(f"Пользователь заблокирован (статус {user['status']})")
+    tg_id = user["telegram_id"]
+    if not tg_id:
+        raise ValueError("У пользователя нет Telegram ID — ответ через бота невозможен")
+    now = utc_now()
+    with connect() as conn:
+        cur = conn.execute(
+            """INSERT INTO support_messages
+                   (user_id, installation_id, telegram_id, direction, message,
+                    admin_read_at, created_at)
+               VALUES (?, ?, ?, 'admin', ?, ?, ?)""",
+            (user_id, user["installation_id"], int(tg_id), text, now, now),
+        )
+        msg_id = int(cur.lastrowid)
+        conn.commit()
+    reply_text = (
+        "💬 <b>Ответ администратора</b>\n\n"
+        f"{html.escape(text)}\n\n"
+        "<i>Это сообщение отправлено через официального бота. "
+        "Ответить можно в приложении.</i>"
+    )
+    ok, err = _support_send_telegram(int(tg_id), reply_text)
+    with connect() as conn:
+        conn.execute(
+            "UPDATE support_messages SET telegram_delivered = ?, telegram_error = ? WHERE id = ?",
+            (1 if ok else 0, err, msg_id),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM support_messages WHERE id = ?", (msg_id,)).fetchone()
+    return {
+        "ok": True,
+        "delivered": ok,
+        "delivery_error": err,
+        "message": _support_message_dict(row),
+    }
+
+
+def support_send_test() -> tuple[bool, str | None]:
+    chat_id, _src = support_admin_chat_id()
+    if not chat_id:
+        return False, "admin_chat_not_configured"
+    return _support_send_telegram(
+        int(chat_id),
+        "✅ Тест уведомлений: сообщения клиентов из приложения будут приходить сюда. "
+        "Ответы отправляйте в дашборде (/users → Сообщения).",
+    )
+
+
 # ───────────────────────────── HTTP-слой ─────────────────────────────
 
 class Handler(BaseHTTPRequestHandler):
@@ -1426,6 +1805,42 @@ class Handler(BaseHTTPRequestHandler):
                     limit = 500
                 return self._json(200, {"users": list_users(limit)})
 
+            if path == "/registration/support/thread":
+                qs = parse_qs(parsed.query)
+                inst_raw = (qs.get("installation_id") or qs.get("install") or [""])[0]
+                mark_read = (qs.get("mark_read") or [""])[0].lower() in ("1", "true", "yes")
+                try:
+                    return self._json(200, support_client_thread(inst_raw, mark_read=mark_read))
+                except ValueError as exc:
+                    return self._json(400, {"error": str(exc)})
+                except PermissionError as exc:
+                    code = str(exc)
+                    msg = (
+                        "Связь с администратором доступна после регистрации через Telegram."
+                        if code == "registration_required"
+                        else "Аккаунт Telegram заблокирован — связь недоступна."
+                    )
+                    return self._json(403, {"error": code, "message": msg})
+
+            if path == "/registration/support/threads":
+                if not self._require_admin():
+                    return
+                return self._json(200, {"threads": support_threads()})
+
+            m = re.fullmatch(r"/registration/support/threads/(\d+)", path)
+            if m:
+                if not self._require_admin():
+                    return
+                try:
+                    return self._json(200, support_admin_thread(int(m.group(1))))
+                except LookupError as exc:
+                    return self._json(404, {"error": str(exc)})
+
+            if path == "/registration/support/settings":
+                if not self._require_admin():
+                    return
+                return self._json(200, support_settings_view())
+
             # публичный профиль (JSON)
             if path.startswith("/registration/profile/"):
                 slug = path[len("/registration/profile/"):].strip("/")
@@ -1530,6 +1945,53 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return self._json(400, {"error": str(exc)})
                 return self._json(200, {"ok": True, **result})
+
+            if path == "/registration/support/message":
+                body = self._read_json()
+                inst_raw = body.get("installation_id") or body.get("install") or ""
+                try:
+                    res = support_client_send(inst_raw, body.get("text"))
+                    return self._json(200, res)
+                except ValueError as exc:
+                    return self._json(400, {"error": str(exc)})
+                except PermissionError as exc:
+                    code = str(exc)
+                    msg = (
+                        "Связь с администратором доступна после регистрации через Telegram."
+                        if code == "registration_required"
+                        else "Аккаунт Telegram заблокирован — связь недоступна."
+                    )
+                    return self._json(403, {"error": code, "message": msg})
+                except RuntimeError as exc:
+                    if str(exc) == "rate_limited":
+                        return self._json(429, {
+                            "error": "rate_limited",
+                            "message": "Слишком много сообщений — попробуйте через несколько минут.",
+                        })
+                    raise
+
+            m = re.fullmatch(r"/registration/support/threads/(\d+)/reply", path)
+            if m:
+                if not self._require_admin():
+                    return
+                body = self._read_json()
+                try:
+                    res = support_admin_reply(int(m.group(1)), body.get("text"))
+                    return self._json(200, res)
+                except ValueError as exc:
+                    return self._json(400, {"error": str(exc)})
+                except LookupError as exc:
+                    return self._json(404, {"error": str(exc)})
+
+            if path == "/registration/support/settings/test":
+                if not self._require_admin():
+                    return
+                ok, err = support_send_test()
+                return self._json(200 if ok else 400, {
+                    "ok": ok,
+                    "error": err,
+                    "message": "Тестовое сообщение отправлено" if ok else "Не удалось отправить тестовое сообщение",
+                })
 
             if path == "/registration/notify":
                 if not self._require_admin():
@@ -1656,6 +2118,17 @@ class Handler(BaseHTTPRequestHandler):
                 except (TypeError, ValueError) as exc:
                     return self._json(400, {"error": str(exc)})
                 return self._json(200, {"ok": True, "default_gift_usd": gift})
+
+            if path == "/registration/support/settings":
+                if not self._require_admin():
+                    return
+                body = self._read_json()
+                try:
+                    chat_id = parse_support_chat_id(body.get("admin_chat_id"))
+                except ValueError as exc:
+                    return self._json(400, {"error": str(exc)})
+                save_support_config(chat_id)
+                return self._json(200, {"ok": True, **support_settings_view()})
 
             parts = path.split("/")
             if len(parts) == 4 and parts[1] == "registration" and parts[2] == "users":
