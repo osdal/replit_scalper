@@ -99,6 +99,8 @@ BANNER_PC_MAX_BYTES = 2 * 1024 * 1024
 BANNER_MOBILE_MAX_BYTES = 1 * 1024 * 1024
 BANNER_MAX_LINK_LEN = 2048
 BANNER_JSON_MAX_BYTES = 6 * 1024 * 1024
+BANNER_REPLACE_COOLDOWN_SEC = 24 * 60 * 60
+BANNER_ADMIN_URL = "https://ai-chart.duckdns.org/pro/admin"
 KYIV_TZ = ZoneInfo("Europe/Kyiv") if ZoneInfo is not None else timezone(timedelta(hours=2))
 
 RPC_URLS = [
@@ -265,6 +267,84 @@ def load_telegram_config() -> dict:
     return {"bot_token": token, "bot_username": username}
 
 
+def admin_telegram_ids() -> list[str]:
+    """Telegram chat_id админов для уведомлений о новых баннерах."""
+    raw = os.environ.get("PRO_BILLING_ADMIN_TELEGRAM_ID") or ""
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def _telegram_send_message(chat_id: str, text: str) -> bool:
+    cfg = load_telegram_config()
+    token = (cfg.get("bot_token") or "").strip()
+    if not token:
+        print("[WARN] admin telegram notify skipped: bot token is not configured", flush=True)
+        return False
+    payload = json.dumps(
+        {
+            "chat_id": chat_id,
+            "text": text,
+            "disable_web_page_preview": True,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        data=payload,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            resp.read()
+            return 200 <= int(resp.status) < 300
+    except Exception as exc:  # noqa: BLE001
+        # Не выводим URL/текст исключения: в URL может быть токен бота.
+        code = getattr(exc, "code", None)
+        print(
+            f"[WARN] admin telegram notify failed: chat={chat_id} "
+            f"error={type(exc).__name__} code={code}",
+            flush=True,
+        )
+        return False
+
+
+def notify_admin_banner_submitted(
+    banner_row: sqlite3.Row,
+    user_row: sqlite3.Row | None,
+    *,
+    event: str = "new",
+) -> None:
+    """Отправить админу в Telegram уведомление о баннере на проверке."""
+    ids = admin_telegram_ids()
+    if not ids:
+        return
+    title = (
+        "✏️ Баннер изменён и ждёт проверки"
+        if event == "update"
+        else "🆕 Новый баннер ждёт проверки"
+    )
+    tg_id = int(user_row["telegram_id"]) if user_row is not None else 0
+    username = (user_row["username"] if user_row is not None else "") or ""
+    first_name = (user_row["first_name"] if user_row is not None else "") or ""
+    owner = f"@{username}" if username else (first_name or "без имени")
+    link = str(banner_row["link_url"] or banner_row["draft_link_url"] or "")
+    if len(link) > 300:
+        link = link[:297] + "…"
+    text = (
+        f"{title}\n"
+        f"Баннер #{int(banner_row['id'])}\n"
+        f"Пользователь: {owner} (tg_id {tg_id}, id {int(banner_row['user_id'])})\n"
+        f"Ссылка: {link}\n"
+        f"Проверить: {BANNER_ADMIN_URL}"
+    )
+    for chat_id in ids:
+        threading.Thread(
+            target=_telegram_send_message,
+            args=(chat_id, text),
+            daemon=True,
+        ).start()
+
+
 def verify_telegram_payload(payload: dict, bot_token: str) -> tuple[bool, str]:
     if not bot_token:
         return False, "Бот ещё не настроен: нет токена"
@@ -350,6 +430,7 @@ def ensure_schema() -> None:
                 photo_url TEXT,
                 status TEXT NOT NULL DEFAULT 'active',
                 paid_until TEXT,
+                granted_days INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -470,6 +551,24 @@ def ensure_schema() -> None:
                 mobile_width INTEGER NOT NULL,
                 mobile_height INTEGER NOT NULL,
                 mobile_bytes INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'approved',
+                rejection_reason TEXT,
+                rules_accepted_at TEXT,
+                last_change_at TEXT,
+                approved_at TEXT,
+                reviewed_at TEXT,
+                version INTEGER NOT NULL DEFAULT 1,
+                draft_link_url TEXT,
+                draft_pc_file TEXT,
+                draft_pc_mime TEXT,
+                draft_pc_width INTEGER NOT NULL DEFAULT 0,
+                draft_pc_height INTEGER NOT NULL DEFAULT 0,
+                draft_pc_bytes INTEGER NOT NULL DEFAULT 0,
+                draft_mobile_file TEXT,
+                draft_mobile_mime TEXT,
+                draft_mobile_width INTEGER NOT NULL DEFAULT 0,
+                draft_mobile_height INTEGER NOT NULL DEFAULT 0,
+                draft_mobile_bytes INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 deleted_at TEXT,
@@ -496,7 +595,55 @@ def ensure_schema() -> None:
             );
             """
         )
+        _migrate_schema(conn)
     os.makedirs(BANNERS_DIR, exist_ok=True)
+
+
+def _migrate_schema(conn: sqlite3.Connection) -> None:
+    """Миграции для уже существующих БД (идемпотентно)."""
+    user_cols = {
+        r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()
+    }
+    if "granted_days" not in user_cols:
+        conn.execute(
+            "ALTER TABLE users ADD COLUMN granted_days INTEGER NOT NULL DEFAULT 0"
+        )
+    banner_cols = {
+        r["name"] for r in conn.execute("PRAGMA table_info(banners)").fetchall()
+    }
+    banner_additions = [
+        ("status", "TEXT NOT NULL DEFAULT 'approved'"),
+        ("rejection_reason", "TEXT"),
+        ("rules_accepted_at", "TEXT"),
+        ("last_change_at", "TEXT"),
+        ("approved_at", "TEXT"),
+        ("reviewed_at", "TEXT"),
+        ("version", "INTEGER NOT NULL DEFAULT 1"),
+        ("draft_link_url", "TEXT"),
+        ("draft_pc_file", "TEXT"),
+        ("draft_pc_mime", "TEXT"),
+        ("draft_pc_width", "INTEGER NOT NULL DEFAULT 0"),
+        ("draft_pc_height", "INTEGER NOT NULL DEFAULT 0"),
+        ("draft_pc_bytes", "INTEGER NOT NULL DEFAULT 0"),
+        ("draft_mobile_file", "TEXT"),
+        ("draft_mobile_mime", "TEXT"),
+        ("draft_mobile_width", "INTEGER NOT NULL DEFAULT 0"),
+        ("draft_mobile_height", "INTEGER NOT NULL DEFAULT 0"),
+        ("draft_mobile_bytes", "INTEGER NOT NULL DEFAULT 0"),
+    ]
+    for col, ddl in banner_additions:
+        if col not in banner_cols:
+            conn.execute(f"ALTER TABLE banners ADD COLUMN {col} {ddl}")
+    conn.execute(
+        "UPDATE banners SET last_change_at = COALESCE(last_change_at, created_at) "
+        "WHERE last_change_at IS NULL"
+    )
+    # Старые баннеры (до модерации) считаются одобренными.
+    conn.execute(
+        "UPDATE banners SET approved_at = COALESCE(approved_at, created_at) "
+        "WHERE status = 'approved' AND approved_at IS NULL "
+        "AND link_url <> '' AND pc_file <> '' AND mobile_file <> ''"
+    )
 
 
 def audit(conn: sqlite3.Connection, actor: str, action: str, target: str = "", details: str = "") -> None:
@@ -1151,53 +1298,214 @@ def banner_stats_for(banner_id: int) -> dict:
     }
 
 
-def serialize_banner(row: sqlite3.Row, *, with_stats: bool = True) -> dict:
-    def image_part(key_file: str, key_mime: str, key_w: str, key_h: str, key_b: str) -> dict:
-        return {
-            "file": row[key_file],
-            "mime": row[key_mime],
-            "width": int(row[key_w] or 0),
-            "height": int(row[key_h] or 0),
-            "bytes": int(row[key_b] or 0),
-        }
+def banner_limit_for_days(days: int) -> int:
+    """Лимит баннеров по сумме оплаченных дней активной Pro."""
+    try:
+        d = int(days or 0)
+    except (TypeError, ValueError):
+        d = 0
+    if d >= 90:
+        return 3
+    if d >= 30:
+        return 2
+    if d >= 1:
+        return 1
+    return 0
 
-    data = {
+
+def banner_history_days_for_user(conn: sqlite3.Connection, user_id: int) -> int:
+    """Вся история оплат: инвойсы + подарки + начисленные вручную сутки."""
+    base = paid_days_total_for_user(conn, int(user_id))
+    row = conn.execute(
+        "SELECT COALESCE(granted_days, 0) AS g FROM users WHERE id = ?",
+        (int(user_id),),
+    ).fetchone()
+    extra = 0
+    if row is not None:
+        try:
+            extra = max(0, int(row["g"] or 0))
+        except (TypeError, ValueError, IndexError):
+            extra = 0
+    return base + extra
+
+
+def banner_limit_for_user(conn: sqlite3.Connection, user_id: int) -> int:
+    row = conn.execute(
+        "SELECT paid_until FROM users WHERE id = ?", (int(user_id),)
+    ).fetchone()
+    if not row or not is_paid_active(row["paid_until"]):
+        return 0
+    days = banner_history_days_for_user(conn, int(user_id))
+    return max(1, banner_limit_for_days(days))
+
+
+def _banner_image_dict(file_name, mime, width, height, size) -> dict:
+    return {
+        "file": str(file_name or ""),
+        "mime": str(mime or ""),
+        "width": int(width or 0),
+        "height": int(height or 0),
+        "bytes": int(size or 0),
+    }
+
+
+def _approved_version(row: sqlite3.Row) -> dict | None:
+    if not row["approved_at"] or not row["pc_file"] or not row["mobile_file"] or not row["link_url"]:
+        return None
+    return {
+        "link_url": row["link_url"],
+        "pc": _banner_image_dict(
+            row["pc_file"], row["pc_mime"], row["pc_width"], row["pc_height"], row["pc_bytes"]
+        ),
+        "mobile": _banner_image_dict(
+            row["mobile_file"], row["mobile_mime"], row["mobile_width"], row["mobile_height"], row["mobile_bytes"]
+        ),
+    }
+
+
+def _draft_version(row: sqlite3.Row) -> dict | None:
+    keys = set(row.keys())
+    if "draft_pc_file" not in keys:
+        return None
+    if not row["draft_link_url"] or not row["draft_pc_file"] or not row["draft_mobile_file"]:
+        return None
+    return {
+        "link_url": row["draft_link_url"],
+        "pc": _banner_image_dict(
+            row["draft_pc_file"], row["draft_pc_mime"], row["draft_pc_width"],
+            row["draft_pc_height"], row["draft_pc_bytes"]
+        ),
+        "mobile": _banner_image_dict(
+            row["draft_mobile_file"], row["draft_mobile_mime"], row["draft_mobile_width"],
+            row["draft_mobile_height"], row["draft_mobile_bytes"]
+        ),
+    }
+
+
+def _banner_fields(row: sqlite3.Row) -> dict:
+    status = row["status"] or "approved"
+    approved = _approved_version(row)
+    draft = _draft_version(row) if status in ("pending", "rejected") else None
+    effective = draft or approved
+    if effective is None:
+        effective = {
+            "link_url": row["link_url"] or "",
+            "pc": _banner_image_dict(
+                row["pc_file"], row["pc_mime"], row["pc_width"], row["pc_height"], row["pc_bytes"]
+            ),
+            "mobile": _banner_image_dict(
+                row["mobile_file"], row["mobile_mime"], row["mobile_width"],
+                row["mobile_height"], row["mobile_bytes"]
+            ),
+        }
+    return {
         "id": int(row["id"]),
         "user_id": int(row["user_id"]),
-        "link_url": row["link_url"],
-        "pc": image_part("pc_file", "pc_mime", "pc_width", "pc_height", "pc_bytes"),
-        "mobile": image_part("mobile_file", "mobile_mime", "mobile_width", "mobile_height", "mobile_bytes"),
+        "link_url": effective["link_url"],
+        "pc": effective["pc"],
+        "mobile": effective["mobile"],
+        "status": status,
+        "rejection_reason": row["rejection_reason"],
+        "has_approved": approved is not None,
+        "approved": approved if (draft is not None and approved is not None) else None,
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
+        "last_change_at": row["last_change_at"] or row["created_at"],
+        "approved_at": row["approved_at"],
+        "rules_accepted_at": row["rules_accepted_at"],
+        "version": int(row["version"] or 1),
     }
+
+
+def serialize_public_banner(row: sqlite3.Row) -> dict:
+    approved = _approved_version(row)
+    if approved is None:
+        return {}
+    return {
+        "id": int(row["id"]),
+        "user_id": int(row["user_id"]),
+        "link_url": approved["link_url"],
+        "pc": approved["pc"],
+        "mobile": approved["mobile"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "approved_at": row["approved_at"],
+    }
+
+
+def serialize_banner(row: sqlite3.Row, *, with_stats: bool = True) -> dict:
+    data = _banner_fields(row)
     if with_stats:
         data["stats"] = banner_stats_for(int(row["id"]))
     return data
 
 
+def serialize_admin_banner(row: sqlite3.Row, owner: sqlite3.Row | None = None) -> dict:
+    data = _banner_fields(row)
+    if owner is not None:
+        owner_active = is_paid_active(owner["paid_until"])
+        data["owner"] = {
+            "id": int(owner["id"]),
+            "telegram_id": int(owner["telegram_id"]),
+            "username": owner["username"],
+            "first_name": owner["first_name"],
+            "last_name": owner["last_name"],
+            "paid_until": owner["paid_until"],
+            "active": owner_active,
+            "days_left": days_left(owner["paid_until"]) if owner_active else 0,
+        }
+    data["deleted_at"] = row["deleted_at"]
+    data["reviewed_at"] = row["reviewed_at"]
+    return data
+
+
 def get_active_paid_banner(banner_id: int) -> sqlite3.Row | None:
-    """Баннер, владелец которого существует и имеет активную оплату."""
-    with db_conn() as conn:
-        row = conn.execute(
-            "SELECT b.*, u.paid_until AS _owner_paid_until FROM banners b "
-            "JOIN users u ON u.id = b.user_id "
-            "WHERE b.id=? AND b.deleted_at IS NULL",
-            (int(banner_id),),
-        ).fetchone()
-    if not row or not is_paid_active(row["_owner_paid_until"]):
-        return None
-    return row
+    """Публично показанный баннер (одобрен, активная Pro, в пределах лимита)."""
+    for row in list_public_banners():
+        if int(row["id"]) == int(banner_id):
+            return row
+    return None
 
 
 def list_public_banners() -> list[sqlite3.Row]:
-    """Все активные баннеры пользователей с активной оплатой (для сайта)."""
+    """Одобренные баннеры активных Pro: не больше лимита на пользователя (самые новые)."""
     with db_conn() as conn:
         rows = conn.execute(
             "SELECT b.*, u.paid_until AS _owner_paid_until FROM banners b "
             "JOIN users u ON u.id = b.user_id "
-            "WHERE b.deleted_at IS NULL ORDER BY b.id"
+            "WHERE b.deleted_at IS NULL AND b.approved_at IS NOT NULL "
+            "AND b.link_url <> '' AND b.pc_file <> '' AND b.mobile_file <> '' "
+            "ORDER BY COALESCE(b.approved_at, b.created_at) DESC, b.id DESC"
         ).fetchall()
-    return [r for r in rows if is_paid_active(r["_owner_paid_until"])]
+        limits: dict[int, int] = {}
+        taken: dict[int, int] = {}
+        selected: list[sqlite3.Row] = []
+        for r in rows:
+            if not is_paid_active(r["_owner_paid_until"]):
+                continue
+            uid = int(r["user_id"])
+            if uid not in limits:
+                limits[uid] = banner_limit_for_user(conn, uid)
+            lim = limits[uid]
+            if lim <= 0:
+                continue
+            if taken.get(uid, 0) >= lim:
+                continue
+            taken[uid] = taken.get(uid, 0) + 1
+            selected.append(r)
+    selected.sort(key=lambda r: (str(r["created_at"] or ""), int(r["id"])))
+    return selected
+
+
+def _banner_allowed_files(row: sqlite3.Row, *, public_only: bool) -> set[str]:
+    files = {str(row["pc_file"] or ""), str(row["mobile_file"] or "")}
+    if not public_only:
+        try:
+            files.add(str(row["draft_pc_file"] or ""))
+            files.add(str(row["draft_mobile_file"] or ""))
+        except (IndexError, KeyError):
+            pass
+    return {f for f in files if f}
 
 
 def _save_banner_file(name: str, data: bytes) -> None:
@@ -1210,23 +1518,94 @@ def _save_banner_file(name: str, data: bytes) -> None:
         pass
 
 
-def create_banner(user_id: int, link: str, pc_spec: object, mobile_spec: object) -> sqlite3.Row:
+def _parse_rules_accepted(value) -> bool:
+    if value is True:
+        return True
+    if isinstance(value, int) and not isinstance(value, bool) and value == 1:
+        return True
+    if isinstance(value, str) and value.strip().lower() in ("true", "1", "yes"):
+        return True
+    return False
+
+
+def _decode_validated_banner_image(spec: object, kind: str) -> dict:
+    label = "ПК-изображение" if kind == "pc" else "Телефонное изображение"
+    expected = BANNER_PC_SIZE if kind == "pc" else BANNER_MOBILE_SIZE
+    max_bytes = BANNER_PC_MAX_BYTES if kind == "pc" else BANNER_MOBILE_MAX_BYTES
+    data = _decode_image_data(spec)
+    if len(data) > max_bytes:
+        mb = max_bytes // (1024 * 1024)
+        raise BannerError("image_too_large", f"{label} больше {max_bytes} байт ({mb} МБ).")
+    mime, w, h = _validate_banner_image_file(data, expected)
+    hint = str(spec.get("mime") or "") if isinstance(spec, dict) else ""
+    if hint and hint != mime:
+        raise BannerError("invalid_image", "MIME не совпадает с содержимым файла.")
+    return {"data": data, "mime": mime, "width": w, "height": h, "bytes": len(data)}
+
+
+def _read_banner_file_bytes(name: str) -> bytes | None:
+    if not name or os.path.basename(name) != name:
+        return None
+    full = os.path.join(BANNERS_DIR, name)
+    try:
+        with open(full, "rb") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def _base_banner_version(row: sqlite3.Row) -> dict | None:
+    """Версия, от которой считается изменение: черновик (pending/rejected) либо одобренная."""
+    status = row["status"] or "approved"
+    if status in ("pending", "rejected"):
+        draft = _draft_version(row)
+        if draft is not None:
+            return draft
+    approved = _approved_version(row)
+    if approved is not None:
+        return approved
+    if row["link_url"] or row["pc_file"] or row["mobile_file"]:
+        return {
+            "link_url": row["link_url"] or "",
+            "pc": _banner_image_dict(
+                row["pc_file"], row["pc_mime"], row["pc_width"], row["pc_height"], row["pc_bytes"]
+            ),
+            "mobile": _banner_image_dict(
+                row["mobile_file"], row["mobile_mime"], row["mobile_width"],
+                row["mobile_height"], row["mobile_bytes"]
+            ),
+        }
+    return None
+
+
+def create_banner(
+    user_id: int,
+    link: str,
+    pc_spec: object,
+    mobile_spec: object,
+    *,
+    rules_accepted=False,
+) -> sqlite3.Row:
+    if not _parse_rules_accepted(rules_accepted):
+        raise BannerError(
+            "rules_required",
+            "Подтвердите согласие с правилами размещения баннеров.",
+            400,
+        )
     link = validate_banner_link(link)
-    pc_data = _decode_image_data(pc_spec)
-    mobile_data = _decode_image_data(mobile_spec)
-    pc_mime_hint = str((pc_spec or {}).get("mime") or "") if isinstance(pc_spec, dict) else ""
-    mobile_mime_hint = str((mobile_spec or {}).get("mime") or "") if isinstance(mobile_spec, dict) else ""
-    if len(pc_data) > BANNER_PC_MAX_BYTES:
-        raise BannerError("image_too_large", f"ПК-изображение больше {BANNER_PC_MAX_BYTES} байт (2 МБ).")
-    if len(mobile_data) > BANNER_MOBILE_MAX_BYTES:
-        raise BannerError("image_too_large", f"Телефонное изображение больше {BANNER_MOBILE_MAX_BYTES} байт (1 МБ).")
+    pc = _decode_validated_banner_image(pc_spec, "pc")
+    mobile = _decode_validated_banner_image(mobile_spec, "mobile")
+    now_dt = utc_now_dt()
+    now = dt_to_iso(now_dt)
     with db_tx() as conn:
         user = conn.execute("SELECT * FROM users WHERE id=?", (int(user_id),)).fetchone()
         if not user:
             raise BannerError("user_not_found", "Пользователь не найден", 404)
         if not is_paid_active(user["paid_until"]):
-            raise BannerError("payment_required", "Оплата доступа истекла. Продлите доступ в /pro.", 403)
-        limit = paid_days_total_for_user(conn, int(user_id))
+            raise BannerError(
+                "payment_required", "Оплата доступа истекла. Продлите доступ в /pro.", 403
+            )
+        limit = banner_limit_for_user(conn, int(user_id))
         cnt = conn.execute(
             "SELECT COUNT(*) AS c FROM banners WHERE user_id=? AND deleted_at IS NULL",
             (int(user_id),),
@@ -1234,39 +1613,61 @@ def create_banner(user_id: int, link: str, pc_spec: object, mobile_spec: object)
         if int(cnt) >= int(limit):
             raise BannerError(
                 "limit_reached",
-                f"Лимит баннеров — {int(limit)} (1 баннер за каждый оплаченный $1). Удалите старый баннер, чтобы добавить новый.",
+                f"Лимит баннеров для вашей PRO — {int(limit)} "
+                "(1–29 оплаченных дней: 1, 30–89: 2, от 90: 3).",
                 409,
             )
-        pc_mime, pc_w, pc_h = _validate_banner_image_file(pc_data, (BANNER_PC_SIZE[0], BANNER_PC_SIZE[1]))
-        mobile_mime, mobile_w, mobile_h = _validate_banner_image_file(
-            mobile_data, (BANNER_MOBILE_SIZE[0], BANNER_MOBILE_SIZE[1])
-        )
-        if pc_mime_hint and pc_mime_hint != pc_mime:
-            raise BannerError("invalid_image", "MIME не совпадает с содержимым файла.")
-        if mobile_mime_hint and mobile_mime_hint != mobile_mime:
-            raise BannerError("invalid_image", "MIME не совпадает с содержимым файла.")
+        # Удаление + новая загрузка не обходят правило замены раз в 24 часа.
+        deleted_rows = conn.execute(
+            "SELECT id, deleted_at FROM banners "
+            "WHERE user_id=? AND deleted_at IS NOT NULL",
+            (int(user_id),),
+        ).fetchall()
+        for del_row in deleted_rows:
+            del_dt = parse_iso(del_row["deleted_at"])
+            if del_dt and (now_dt - del_dt).total_seconds() < BANNER_REPLACE_COOLDOWN_SEC:
+                avail = dt_to_iso(
+                    del_dt + timedelta(seconds=BANNER_REPLACE_COOLDOWN_SEC)
+                )
+                raise BannerError(
+                    "cooldown",
+                    "Удалённый баннер нельзя заменить новым раньше чем через 24 часа. "
+                    f"Следующая загрузка доступна: {avail}.",
+                    429,
+                )
         inst = get_active_installation(conn, int(user_id))
         inst_id = inst["installation_id"] if inst else ""
-        now = utc_now()
+        cols = (
+            "user_id, installation_id, link_url, pc_file, pc_mime, pc_width, pc_height, "
+            "pc_bytes, mobile_file, mobile_mime, mobile_width, mobile_height, mobile_bytes, "
+            "status, rejection_reason, rules_accepted_at, last_change_at, approved_at, version, "
+            "draft_link_url, draft_pc_file, draft_pc_mime, draft_pc_width, draft_pc_height, "
+            "draft_pc_bytes, draft_mobile_file, draft_mobile_mime, draft_mobile_width, "
+            "draft_mobile_height, draft_mobile_bytes, created_at, updated_at"
+        )
+        params = (
+            int(user_id), inst_id, "", "", "", 0, 0, 0, "", "", 0, 0, 0,
+            "pending", None, now, now, None, 1,
+            link, "", pc["mime"], pc["width"], pc["height"], pc["bytes"],
+            "", mobile["mime"], mobile["width"], mobile["height"], mobile["bytes"],
+            now, now,
+        )
+        placeholders = ",".join("?" for _ in params)
         cur = conn.execute(
-            """INSERT INTO banners
-               (user_id, installation_id, link_url, pc_file, pc_mime, pc_width, pc_height,
-                pc_bytes, mobile_file, mobile_mime, mobile_width, mobile_height, mobile_bytes,
-                created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                int(user_id), inst_id, link, "", pc_mime, pc_w, pc_h, len(pc_data),
-                "", mobile_mime, mobile_w, mobile_h, len(mobile_data), now, now,
-            ),
+            f"INSERT INTO banners ({cols}) VALUES ({placeholders})", params
         )
         bid = int(cur.lastrowid)
-        pc_name = f"banner_{bid}_pc{BANNER_MIME_EXT[pc_mime]}"
-        mobile_name = f"banner_{bid}_mobile{BANNER_MIME_EXT[mobile_mime]}"
-        _save_banner_file(pc_name, pc_data)
-        _save_banner_file(mobile_name, mobile_data)
+        pc_name = f"banner_{bid}_v1_pc{BANNER_MIME_EXT[pc['mime']]}"
+        mobile_name = f"banner_{bid}_v1_mobile{BANNER_MIME_EXT[mobile['mime']]}"
+        _save_banner_file(pc_name, pc["data"])
+        _save_banner_file(mobile_name, mobile["data"])
         conn.execute(
-            """UPDATE banners SET pc_file=?, mobile_file=? WHERE id=?""",
+            "UPDATE banners SET draft_pc_file=?, draft_mobile_file=? WHERE id=?",
             (pc_name, mobile_name, bid),
+        )
+        audit(
+            conn, "user", "banner_created", f"banner:{bid}",
+            f"user={int(user_id)} version=1 rules_accepted_at={now}",
         )
     result = get_banner_for_user(int(user_id), bid)
     if not result:
@@ -1274,18 +1675,120 @@ def create_banner(user_id: int, link: str, pc_spec: object, mobile_spec: object)
     return result
 
 
-def update_banner_link(user_id: int, banner_id: int, link: str) -> sqlite3.Row:
-    link = validate_banner_link(link)
+def update_banner(
+    user_id: int,
+    banner_id: int,
+    link: str | None,
+    pc_spec: object | None = None,
+    mobile_spec: object | None = None,
+    *,
+    rules_accepted=False,
+) -> sqlite3.Row:
+    if not _parse_rules_accepted(rules_accepted):
+        raise BannerError(
+            "rules_required",
+            "Подтвердите согласие с правилами размещения баннеров.",
+            400,
+        )
+    new_pc = _decode_validated_banner_image(pc_spec, "pc") if pc_spec is not None else None
+    new_mobile = (
+        _decode_validated_banner_image(mobile_spec, "mobile")
+        if mobile_spec is not None
+        else None
+    )
+    now_dt = utc_now_dt()
+    now = dt_to_iso(now_dt)
     with db_tx() as conn:
         row = conn.execute(
-            "SELECT id FROM banners WHERE id=? AND user_id=? AND deleted_at IS NULL",
+            "SELECT * FROM banners WHERE id=? AND user_id=? AND deleted_at IS NULL",
             (int(banner_id), int(user_id)),
         ).fetchone()
         if not row:
             raise LookupError("banner_not_found")
+        status = row["status"] or "approved"
+        if status != "rejected":
+            last_dt = parse_iso(row["last_change_at"] or row["created_at"])
+            if last_dt:
+                elapsed = (now_dt - last_dt).total_seconds()
+                if elapsed < BANNER_REPLACE_COOLDOWN_SEC:
+                    avail = dt_to_iso(
+                        last_dt + timedelta(seconds=BANNER_REPLACE_COOLDOWN_SEC)
+                    )
+                    raise BannerError(
+                        "cooldown",
+                        "Заменять баннер можно не чаще 1 раза в 24 часа. "
+                        f"Следующая замена доступна: {avail}.",
+                        429,
+                    )
+        base = _base_banner_version(row)
+        if base is None:
+            raise BannerError("banner_empty", "У баннера нет сохранённой версии.", 409)
+        base_link = base["link_url"]
+        eff_link = base_link if link is None else validate_banner_link(link)
+
+        def resolve_image(kind: str, incoming: dict | None, base_img: dict) -> tuple[dict, bool]:
+            if incoming is None:
+                return base_img, False
+            old_bytes = _read_banner_file_bytes(base_img["file"])
+            if old_bytes is not None and old_bytes == incoming["data"]:
+                return base_img, False
+            return {
+                "file": "",
+                "mime": incoming["mime"],
+                "width": incoming["width"],
+                "height": incoming["height"],
+                "bytes": incoming["bytes"],
+                "_data": incoming["data"],
+            }, True
+
+        pc_resolved, pc_changed = resolve_image("pc", new_pc, base["pc"])
+        mobile_resolved, mobile_changed = resolve_image("mobile", new_mobile, base["mobile"])
+        link_changed = eff_link != base_link
+        if not (link_changed or pc_changed or mobile_changed) and status != "rejected":
+            raise BannerError(
+                "no_changes",
+                "Изменений нет: измените ссылку или изображение.",
+                400,
+            )
+        version = int(row["version"] or 1) + 1
+        if pc_changed:
+            pc_file = f"banner_{int(banner_id)}_v{version}_pc{BANNER_MIME_EXT[pc_resolved['mime']]}"
+            pc_resolved["file"] = pc_file
+            _save_banner_file(pc_file, pc_resolved.pop("_data"))
+        else:
+            pc_resolved = dict(pc_resolved)
+            pc_file = pc_resolved["file"]
+        if mobile_changed:
+            mobile_file = (
+                f"banner_{int(banner_id)}_v{version}_mobile"
+                f"{BANNER_MIME_EXT[mobile_resolved['mime']]}"
+            )
+            mobile_resolved["file"] = mobile_file
+            _save_banner_file(mobile_file, mobile_resolved.pop("_data"))
+        else:
+            mobile_resolved = dict(mobile_resolved)
+            mobile_file = mobile_resolved["file"]
         conn.execute(
-            "UPDATE banners SET link_url=?, updated_at=? WHERE id=?",
-            (link, utc_now(), int(banner_id)),
+            """UPDATE banners SET
+                 status='pending', rejection_reason=NULL, reviewed_at=NULL,
+                 rules_accepted_at=?, last_change_at=?, updated_at=?, version=?,
+                 draft_link_url=?, draft_pc_file=?, draft_pc_mime=?, draft_pc_width=?,
+                 draft_pc_height=?, draft_pc_bytes=?,
+                 draft_mobile_file=?, draft_mobile_mime=?, draft_mobile_width=?,
+                 draft_mobile_height=?, draft_mobile_bytes=?
+               WHERE id=?""",
+            (
+                now, now, now, version,
+                eff_link, pc_file, pc_resolved["mime"], pc_resolved["width"],
+                pc_resolved["height"], pc_resolved["bytes"],
+                mobile_file, mobile_resolved["mime"], mobile_resolved["width"],
+                mobile_resolved["height"], mobile_resolved["bytes"],
+                int(banner_id),
+            ),
+        )
+        audit(
+            conn, "user", "banner_updated", f"banner:{int(banner_id)}",
+            f"user={int(user_id)} version={version} status_was={status}",
         )
     result = get_banner_for_user(int(user_id), int(banner_id))
     if not result:
@@ -1293,13 +1796,186 @@ def update_banner_link(user_id: int, banner_id: int, link: str) -> sqlite3.Row:
     return result
 
 
+def update_banner_link(user_id: int, banner_id: int, link: str, *, rules_accepted=False) -> sqlite3.Row:
+    """Совместимая обёртка: изменить только ссылку (через модерацию)."""
+    return update_banner(
+        user_id, banner_id, link, None, None, rules_accepted=rules_accepted
+    )
+
+
+def admin_list_banners() -> list[dict]:
+    with db_conn() as conn:
+        rows = conn.execute(
+            "SELECT b.* FROM banners b WHERE b.deleted_at IS NULL "
+            "ORDER BY CASE COALESCE(b.status,'approved') "
+            "WHEN 'pending' THEN 0 WHEN 'rejected' THEN 1 ELSE 2 END, "
+            "COALESCE(b.last_change_at, b.created_at) DESC, b.id DESC"
+        ).fetchall()
+        owners: dict[int, sqlite3.Row | None] = {}
+        result = []
+        for r in rows:
+            uid = int(r["user_id"])
+            if uid not in owners:
+                owners[uid] = conn.execute(
+                    "SELECT * FROM users WHERE id=?", (uid,)
+                ).fetchone()
+            result.append(serialize_admin_banner(r, owners[uid]))
+        return result
+
+
+def admin_approve_banner(banner_id: int) -> sqlite3.Row:
+    now = utc_now()
+    with db_tx() as conn:
+        row = conn.execute(
+            "SELECT * FROM banners WHERE id=? AND deleted_at IS NULL",
+            (int(banner_id),),
+        ).fetchone()
+        if not row:
+            raise LookupError("banner_not_found")
+        if _draft_version(row) is None:
+            raise BannerError("nothing_to_approve", "Нет версии баннера на проверке.", 409)
+        status = row["status"] or "approved"
+        if status not in ("pending", "rejected"):
+            raise BannerError("not_pending", "Баннер не находится на проверке.", 409)
+        conn.execute(
+            """UPDATE banners SET
+                 link_url=?, pc_file=?, pc_mime=?, pc_width=?, pc_height=?, pc_bytes=?,
+                 mobile_file=?, mobile_mime=?, mobile_width=?, mobile_height=?, mobile_bytes=?,
+                 status='approved', rejection_reason=NULL, approved_at=?, reviewed_at=?,
+                 updated_at=?,
+                 draft_link_url=NULL, draft_pc_file=NULL, draft_pc_mime=NULL,
+                 draft_pc_width=0, draft_pc_height=0, draft_pc_bytes=0,
+                 draft_mobile_file=NULL, draft_mobile_mime=NULL, draft_mobile_width=0,
+                 draft_mobile_height=0, draft_mobile_bytes=0
+               WHERE id=?""",
+            (
+                row["draft_link_url"], row["draft_pc_file"], row["draft_pc_mime"],
+                row["draft_pc_width"], row["draft_pc_height"], row["draft_pc_bytes"],
+                row["draft_mobile_file"], row["draft_mobile_mime"],
+                row["draft_mobile_width"], row["draft_mobile_height"],
+                row["draft_mobile_bytes"], now, now, now, int(banner_id),
+            ),
+        )
+        audit(
+            conn, "admin", "banner_approved", f"banner:{int(banner_id)}",
+            f"user={row['user_id']} version={row['version']}",
+        )
+        updated = conn.execute(
+            "SELECT * FROM banners WHERE id=?", (int(banner_id),)
+        ).fetchone()
+    return updated
+
+
+def admin_reject_banner(banner_id: int, reason: str) -> sqlite3.Row:
+    reason = str(reason or "").strip()
+    if not reason:
+        raise BannerError("reason_required", "Укажите причину отклонения баннера.", 400)
+    reason = reason[:1000]
+    now = utc_now()
+    with db_tx() as conn:
+        row = conn.execute(
+            "SELECT * FROM banners WHERE id=? AND deleted_at IS NULL",
+            (int(banner_id),),
+        ).fetchone()
+        if not row:
+            raise LookupError("banner_not_found")
+        if _draft_version(row) is None:
+            raise BannerError("nothing_to_reject", "Нет версии баннера на проверке.", 409)
+        if (row["status"] or "") != "pending":
+            raise BannerError("not_pending", "Баннер не находится на проверке.", 409)
+        conn.execute(
+            "UPDATE banners SET status='rejected', rejection_reason=?, "
+            "reviewed_at=?, updated_at=? WHERE id=?",
+            (reason, now, now, int(banner_id)),
+        )
+        audit(
+            conn, "admin", "banner_rejected", f"banner:{int(banner_id)}",
+            f"user={row['user_id']} reason={reason}",
+        )
+        updated = conn.execute(
+            "SELECT * FROM banners WHERE id=?", (int(banner_id),)
+        ).fetchone()
+    return updated
+
+
+def admin_delete_banner(
+    banner_id: int,
+    *,
+    reason: str = "",
+    compensate_days: int = 0,
+) -> dict:
+    try:
+        comp = int(compensate_days or 0)
+    except (TypeError, ValueError):
+        raise BannerError(
+            "invalid_compensate_days", "Некорректное число дней продления.", 400
+        )
+    if comp < 0 or comp > 3650:
+        raise BannerError(
+            "invalid_compensate_days", "Число дней продления — от 0 до 3650.", 400
+        )
+    now = utc_now()
+    with db_tx() as conn:
+        row = conn.execute(
+            "SELECT * FROM banners WHERE id=? AND deleted_at IS NULL",
+            (int(banner_id),),
+        ).fetchone()
+        if not row:
+            raise LookupError("banner_not_found")
+        conn.execute(
+            "UPDATE banners SET deleted_at=?, updated_at=? WHERE id=?",
+            (now, now, int(banner_id)),
+        )
+        audit(
+            conn, "admin", "banner_deleted", f"banner:{int(banner_id)}",
+            f"user={row['user_id']} compensate_days={comp} "
+            f"{str(reason or '').strip()}".strip(),
+        )
+        user_obj = None
+        if comp > 0:
+            user = conn.execute(
+                "SELECT * FROM users WHERE id=?", (int(row["user_id"]),)
+            ).fetchone()
+            if not user:
+                raise BannerError("user_not_found", "Владелец баннера не найден.", 404)
+            new_until = compute_paid_until(user["paid_until"], comp)
+            conn.execute(
+                "UPDATE users SET paid_until=?, "
+                "granted_days=COALESCE(granted_days,0)+?, updated_at=? WHERE id=?",
+                (new_until, comp, now, int(user["id"])),
+            )
+            audit(
+                conn, "admin", "banner_delete_compensation", f"user:{user['id']}",
+                f"banner={int(banner_id)} days={comp} new_until={new_until} "
+                f"{str(reason or '').strip()}".strip(),
+            )
+            user_row = conn.execute(
+                "SELECT * FROM users WHERE id=?", (int(user["id"]),)
+            ).fetchone()
+            user_obj = serialize_user(user_row, conn)
+        return {
+            "id": int(banner_id),
+            "deleted": True,
+            "compensate_days": comp,
+            "user": user_obj,
+        }
+
+
 def delete_banner(user_id: int, banner_id: int) -> bool:
+    now = utc_now()
     with db_tx() as conn:
         cur = conn.execute(
-            "UPDATE banners SET deleted_at=? WHERE id=? AND user_id=? AND deleted_at IS NULL",
-            (utc_now(), int(banner_id), int(user_id)),
+            "UPDATE banners SET deleted_at=?, updated_at=? "
+            "WHERE id=? AND user_id=? AND deleted_at IS NULL",
+            (now, now, int(banner_id), int(user_id)),
         )
-        return cur.rowcount > 0
+        if cur.rowcount > 0:
+            audit(
+                conn, "user", "banner_deleted", f"banner:{int(banner_id)}",
+                f"user={int(user_id)}",
+            )
+            return True
+        return False
 
 
 def record_banner_impression(banner_id: int, user_id: int) -> None:
@@ -1714,8 +2390,9 @@ def admin_grant_days(user_id: int, days: int, note: str = "") -> dict:
         now = utc_now()
         new_until = compute_paid_until(user["paid_until"], days)
         conn.execute(
-            "UPDATE users SET paid_until = ?, updated_at = ? WHERE id = ?",
-            (new_until, now, user_id),
+            "UPDATE users SET paid_until = ?, "
+            "granted_days = COALESCE(granted_days, 0) + ?, updated_at = ? WHERE id = ?",
+            (new_until, days, now, user_id),
         )
         audit(
             conn,
@@ -1838,11 +2515,14 @@ def admin_overview() -> dict:
                 conn.execute("SELECT telegram_id FROM users WHERE id = ?", (r["user_id"],)).fetchone()["telegram_id"]
             ) if conn.execute("SELECT 1 FROM users WHERE id = ?", (r["user_id"],)).fetchone() else None
             installations.append(item)
+        banners = admin_list_banners()
         return {
             "users": users,
             "invoices": invoices,
             "installations": installations,
             "unmatched_transfers": unmatched,
+            "banners": banners,
+            "pending_banners": sum(1 for b in banners if b.get("status") == "pending"),
             "wallet_configured": wallet_configured(),
             "wallet_address": WALLET_ADDRESS,
             "usdt_contract": USDT_CONTRACT,
@@ -2294,10 +2974,18 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return user
 
-    def _send_banner_file(self, banner: sqlite3.Row | None, filename: str) -> None:
+    def _send_banner_file(
+        self,
+        banner: sqlite3.Row | None,
+        filename: str,
+        *,
+        public_only: bool = False,
+    ) -> None:
         if banner is None or not filename or os.path.basename(filename) != filename:
             return self._json(404, {"error": "not_found"})
-        if not re.match(r"^banner_\d+_(?:pc|mobile)\.(png|jpg|webp)$", filename):
+        if not re.match(r"^banner_\d+(?:_v\d+)?_(?:pc|mobile)\.(png|jpg|webp)$", filename):
+            return self._json(404, {"error": "not_found"})
+        if filename not in _banner_allowed_files(banner, public_only=public_only):
             return self._json(404, {"error": "not_found"})
         full = os.path.join(BANNERS_DIR, filename)
         if not os.path.isfile(full):
@@ -2320,14 +3008,26 @@ class Handler(BaseHTTPRequestHandler):
         if not user:
             return
         banner = get_banner_for_user(int(user["id"]), banner_id)
-        self._send_banner_file(banner, filename)
+        self._send_banner_file(banner, filename, public_only=False)
 
     def _serve_public_banner_file(self, banner_id: int, filename: str) -> None:
-        self._send_banner_file(get_active_paid_banner(banner_id), filename)
+        self._send_banner_file(
+            get_active_paid_banner(banner_id), filename, public_only=True
+        )
+
+    def _serve_admin_banner_file(self, banner_id: int, filename: str) -> None:
+        with db_conn() as conn:
+            banner = conn.execute(
+                "SELECT * FROM banners WHERE id=?", (int(banner_id),)
+            ).fetchone()
+        self._send_banner_file(banner, filename, public_only=False)
 
     def _redirect_to_banner(self, banner: sqlite3.Row) -> None:
+        link = str(banner["link_url"] or "")
+        if not link:
+            link = str(_banner_fields(banner).get("link_url") or "/")
         self.send_response(302)
-        self.send_header("Location", str(banner["link_url"]))
+        self.send_header("Location", link)
         self.send_header("Content-Length", "0")
         self._security_headers()
         self.end_headers()
@@ -2543,6 +3243,21 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 return self._json(200, {"invoices": admin_overview()["invoices"]})
 
+            if path == "/admin/banners":
+                if not self._require_admin():
+                    return
+                banners = admin_list_banners()
+                return self._json(200, {
+                    "banners": banners,
+                    "pending": sum(1 for b in banners if b.get("status") == "pending"),
+                })
+
+            m = re.fullmatch(r"/admin/banners/(\d+)/file/([A-Za-z0-9._-]+)", path)
+            if m:
+                if not self._require_admin():
+                    return
+                return self._serve_admin_banner_file(int(m.group(1)), m.group(2))
+
             # рекламные баннеры (токен лицензии в заголовке X-License-Token)
             if path == "/banners":
                 user = self._banner_user()
@@ -2550,10 +3265,13 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 banners = list_banners_for_user(int(user["id"]))
                 with db_conn() as conn:
-                    limit = paid_days_total_for_user(conn, int(user["id"]))
+                    limit = banner_limit_for_user(conn, int(user["id"]))
+                    history_days = banner_history_days_for_user(conn, int(user["id"]))
                 return self._json(200, {
                     "banners": [serialize_banner(r) for r in banners],
                     "limit": int(limit),
+                    "paid_days_history": int(history_days),
+                    "cooldown_hours": 24,
                 })
 
             if path == "/banners/active":
@@ -2565,11 +3283,11 @@ class Handler(BaseHTTPRequestHandler):
                     "banners": [serialize_banner(r, with_stats=False) for r in banners]
                 })
 
-            # публичный показ на сайте: все баннеры пользователей с активной оплатой
+            # публичный показ: только одобренные, при активной Pro, в пределах лимита
             if path == "/banners/public":
                 banners = list_public_banners()
                 return self._json(200, {
-                    "banners": [serialize_banner(r, with_stats=False) for r in banners]
+                    "banners": [serialize_public_banner(r) for r in banners]
                 })
 
             m = re.fullmatch(r"/banners/public/file/(\d+)/([A-Za-z0-9._-]+)", path)
@@ -2823,6 +3541,37 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(404, {"error": "no_active_installation"})
                 return self._json(200, {"ok": True})
 
+            # админская модерация баннеров
+            m = re.fullmatch(r"/admin/banners/(\d+)/(approve|reject|delete)", path)
+            if m:
+                if not self._require_admin():
+                    return
+                bid = int(m.group(1))
+                action = m.group(2)
+                try:
+                    if action == "approve":
+                        row = admin_approve_banner(bid)
+                        return self._json(200, {
+                            "ok": True,
+                            "banner": serialize_admin_banner(row),
+                        })
+                    if action == "reject":
+                        row = admin_reject_banner(bid, str(body.get("reason") or ""))
+                        return self._json(200, {
+                            "ok": True,
+                            "banner": serialize_admin_banner(row),
+                        })
+                    res = admin_delete_banner(
+                        bid,
+                        reason=str(body.get("reason") or ""),
+                        compensate_days=body.get("compensate_days") or 0,
+                    )
+                    return self._json(200, {"ok": True, **res})
+                except BannerError as exc:
+                    return self._json(exc.status, {"error": exc.code, "message": exc.message})
+                except LookupError:
+                    return self._json(404, {"error": "banner_not_found", "message": "Баннер не найден"})
+
             # рекламные баннеры (управление; токен лицензии в заголовке X-License-Token)
             if path == "/banners":
                 user = self._banner_user()
@@ -2834,11 +3583,13 @@ class Handler(BaseHTTPRequestHandler):
                         str(body.get("link") or ""),
                         body.get("pc") if body.get("pc") is not None else {},
                         body.get("mobile") if body.get("mobile") is not None else {},
+                        rules_accepted=body.get("rules_accepted"),
                     )
                 except BannerError as exc:
                     return self._json(exc.status, {"error": exc.code, "message": exc.message})
                 except LookupError:
                     return self._json(404, {"error": "not_found"})
+                notify_admin_banner_submitted(res, user, event="new")
                 return self._json(200, {"banner": serialize_banner(res)})
 
             m = re.fullmatch(r"/banners/(\d+)", path)
@@ -2847,13 +3598,19 @@ class Handler(BaseHTTPRequestHandler):
                 if not user:
                     return
                 try:
-                    res = update_banner_link(
-                        int(user["id"]), int(m.group(1)), str(body.get("link") or "")
+                    res = update_banner(
+                        int(user["id"]),
+                        int(m.group(1)),
+                        None if body.get("link") is None else str(body.get("link") or ""),
+                        body.get("pc") if body.get("pc") is not None else None,
+                        body.get("mobile") if body.get("mobile") is not None else None,
+                        rules_accepted=body.get("rules_accepted"),
                     )
                 except BannerError as exc:
                     return self._json(exc.status, {"error": exc.code, "message": exc.message})
                 except LookupError:
                     return self._json(404, {"error": "not_found"})
+                notify_admin_banner_submitted(res, user, event="update")
                 return self._json(200, {"banner": serialize_banner(res)})
 
             if path == "/banners/impression":
@@ -2905,13 +3662,19 @@ class Handler(BaseHTTPRequestHandler):
                 if not user:
                     return
                 try:
-                    res = update_banner_link(
-                        int(user["id"]), int(m.group(1)), str(body.get("link") or "")
+                    res = update_banner(
+                        int(user["id"]),
+                        int(m.group(1)),
+                        None if body.get("link") is None else str(body.get("link") or ""),
+                        body.get("pc") if body.get("pc") is not None else None,
+                        body.get("mobile") if body.get("mobile") is not None else None,
+                        rules_accepted=body.get("rules_accepted"),
                     )
                 except BannerError as exc:
                     return self._json(exc.status, {"error": exc.code, "message": exc.message})
                 except LookupError:
                     return self._json(404, {"error": "not_found"})
+                notify_admin_banner_submitted(res, user, event="update")
                 return self._json(200, {"banner": serialize_banner(res)})
             return self._json(404, {"error": "not_found"})
         except Exception as exc:  # noqa: BLE001
@@ -2929,6 +3692,17 @@ class Handler(BaseHTTPRequestHandler):
                 if not delete_banner(int(user["id"]), int(m.group(1))):
                     return self._json(404, {"error": "not_found"})
                 return self._json(200, {"ok": True, "deleted": int(m.group(1))})
+            m = re.fullmatch(r"/admin/banners/(\d+)", path)
+            if m:
+                if not self._require_admin():
+                    return
+                try:
+                    res = admin_delete_banner(int(m.group(1)))
+                except BannerError as exc:
+                    return self._json(exc.status, {"error": exc.code, "message": exc.message})
+                except LookupError:
+                    return self._json(404, {"error": "banner_not_found", "message": "Баннер не найден"})
+                return self._json(200, {"ok": True, **res})
             return self._json(404, {"error": "not_found"})
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()

@@ -95,13 +95,17 @@
 
     const activeUsers = data.users.filter((u) => u.active).length;
     const pendingInvoices = data.invoices.filter((i) => i.status === "pending").length;
+    const pendingBanners = data.pending_banners ?? (data.banners || []).filter((b) => b.status === "pending").length;
     $("stats-row").innerHTML = [
       ["Пользователей", data.users.length],
       ["Активных", activeUsers],
       ["Инвойсов", data.invoices.length],
       ["Ожидают", pendingInvoices],
+      ["Баннеров на проверке", pendingBanners],
       ["Кошелёк", data.wallet_configured ? "настроен" : "не настроен"],
     ].map(([label, value]) => `<span class="stat-chip">${esc(label)}<b>${esc(value)}</b></span>`).join("");
+
+    renderBanners(data.banners || []);
 
     $("users-body").innerHTML = data.users.map((u) => {
       const name = [u.first_name, u.last_name].filter(Boolean).join(" ");
@@ -142,6 +146,92 @@
       <td><span class="pill neutral">${esc(tr.status)}</span></td>
       <td class="nowrap">${esc(fmtDate(tr.created_at))}</td>
     </tr>`).join("");
+  }
+
+  const adminImageUrls = [];
+
+  function clearAdminImages() {
+    while (adminImageUrls.length) {
+      URL.revokeObjectURL(adminImageUrls.pop());
+    }
+  }
+
+  function bannerStatusPill(status) {
+    if (status === "pending") return '<span class="pill pending">НА ПРОВЕРКЕ</span>';
+    if (status === "rejected") return '<span class="pill inactive">ОТКЛОНЁН</span>';
+    return '<span class="pill active">ОДОБРЕН</span>';
+  }
+
+  async function loadAdminBannerImages() {
+    const imgs = Array.from(document.querySelectorAll("#banners-list img[data-banner-file]"));
+    await Promise.all(imgs.map(async (img) => {
+      const id = img.getAttribute("data-banner-id");
+      const file = img.getAttribute("data-banner-file");
+      try {
+        const res = await fetch(
+          `${API_BASE}/admin/banners/${encodeURIComponent(id)}/file/${encodeURIComponent(file)}`,
+          { headers: { "X-Admin-Token": adminToken } },
+        );
+        if (!res.ok) return;
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        adminImageUrls.push(url);
+        img.src = url;
+      } catch (e) {
+        /* изображение не загрузилось — карточка остаётся без превью */
+      }
+    }));
+  }
+
+  function renderBanners(banners) {
+    clearAdminImages();
+    const box = $("banners-list");
+    if (!box) return;
+    if (!banners.length) {
+      box.innerHTML = '<div class="muted small">Баннеров нет.</div>';
+      return;
+    }
+    box.innerHTML = banners.map((b) => {
+      const owner = b.owner || {};
+      const name = [owner.first_name, owner.last_name].filter(Boolean).join(" ");
+      const handle = owner.username ? `@${owner.username}` : "";
+      const images = [];
+      if (b.pc && b.pc.file) {
+        images.push(`<figure><img class="banner-thumb" data-banner-id="${esc(b.id)}" data-banner-file="${esc(b.pc.file)}" alt="ПК"><figcaption>ПК · версия ${esc(b.version)}</figcaption></figure>`);
+      }
+      if (b.mobile && b.mobile.file) {
+        images.push(`<figure><img class="banner-thumb banner-thumb-mobile" data-banner-id="${esc(b.id)}" data-banner-file="${esc(b.mobile.file)}" alt="Телефон"><figcaption>Телефон</figcaption></figure>`);
+      }
+      const old = b.approved
+        ? `<div class="small muted">Пока идёт проверка, на сайте показывается прежняя версия: <a href="${esc(b.approved.link_url)}" target="_blank" rel="noreferrer">${esc(b.approved.link_url)}</a></div>`
+        : "";
+      const reason = b.rejection_reason
+        ? `<div class="small" style="color:#ffb4ae;">Причина отклонения: ${esc(b.rejection_reason)}</div>`
+        : "";
+      const actions = [];
+      if (b.status === "pending" || b.status === "rejected") {
+        actions.push(`<button class="btn btn-primary btn-sm" data-banner-action="approve" data-banner-id="${esc(b.id)}" type="button">Одобрить</button>`);
+      }
+      if (b.status === "pending") {
+        actions.push(`<button class="btn btn-sm" data-banner-action="reject" data-banner-id="${esc(b.id)}" type="button">Отклонить</button>`);
+      }
+      actions.push(`<button class="btn btn-danger btn-sm" data-banner-action="delete" data-banner-id="${esc(b.id)}" type="button">Удалить</button>`);
+      if (b.status !== "approved") {
+        actions.push(`<button class="btn btn-ghost btn-sm" data-banner-action="delete-mistake" data-banner-id="${esc(b.id)}" type="button">Удалить по ошибке (+дни)</button>`);
+      }
+      return `<div class="banner-admin-item">
+        <div class="banner-admin-head">
+          <div><b>#${esc(b.id)}</b> ${bannerStatusPill(b.status)} <span class="small muted">${esc(fmtDate(b.last_change_at || b.updated_at))}</span></div>
+          <div class="small muted">user #${esc(owner.id || b.user_id)} · tg ${esc(owner.telegram_id || "—")} ${esc(handle)} ${esc(name)} · Pro до ${esc(fmtDate(owner.paid_until))}${owner.active ? "" : " (не активна)"}</div>
+        </div>
+        <div class="small">Ссылка: <a href="${esc(b.link_url)}" target="_blank" rel="noreferrer">${esc(b.link_url)}</a></div>
+        ${reason}
+        ${old}
+        <div class="banner-admin-thumbs">${images.join("")}</div>
+        <div class="banner-admin-actions">${actions.join("")}</div>
+      </div>`;
+    }).join("");
+    void loadAdminBannerImages();
   }
 
   async function load() {
@@ -223,6 +313,55 @@
         toast(e.message || "Не удалось начислить", "error");
       }
     });
+    $("banners-list").addEventListener("click", async (ev) => {
+      const btn = ev.target.closest("button[data-banner-action]");
+      if (!btn) return;
+      const id = parseInt(btn.getAttribute("data-banner-id"), 10);
+      const action = btn.getAttribute("data-banner-action");
+      if (!Number.isFinite(id) || id < 1) return;
+      try {
+        if (action === "approve") {
+          await api(`/admin/banners/${id}/approve`, { method: "POST", body: {} });
+          toast(`Баннер #${id} одобрен и опубликован.`, "ok");
+        } else if (action === "reject") {
+          const reason = window.prompt(`Причина отклонения баннера #${id}:`, "");
+          if (reason === null) return;
+          if (!reason.trim()) {
+            toast("Укажите причину отклонения.", "error");
+            return;
+          }
+          await api(`/admin/banners/${id}/reject`, {
+            method: "POST",
+            body: { reason: reason.trim() },
+          });
+          toast(`Баннер #${id} отклонён.`, "ok");
+        } else if (action === "delete") {
+          if (!window.confirm(`Удалить баннер #${id} как нарушение? Деньги за Pro не возвращаются.`)) return;
+          await api(`/admin/banners/${id}/delete`, {
+            method: "POST",
+            body: { reason: "violation" },
+          });
+          toast(`Баннер #${id} удалён.`, "ok");
+        } else if (action === "delete-mistake") {
+          const raw = window.prompt(`Удалить баннер #${id} по ошибке и продлить срок Pro на сколько дней?`, "1");
+          if (raw === null) return;
+          const days = parseInt(raw, 10);
+          if (!Number.isFinite(days) || days < 1 || days > 3650) {
+            toast("Укажите число дней от 1 до 3650.", "error");
+            return;
+          }
+          await api(`/admin/banners/${id}/delete`, {
+            method: "POST",
+            body: { reason: "mistake", compensate_days: days },
+          });
+          toast(`Баннер #${id} удалён, срок Pro продлён на ${days} сут.`, "ok");
+        }
+        await load();
+      } catch (e) {
+        toast(e.message || "Не удалось выполнить действие", "error");
+      }
+    });
+
     $("confirm-btn").addEventListener("click", async () => {
       const invoiceId = parseInt($("confirm-invoice-id").value, 10);
       const tx = $("confirm-tx").value.trim();

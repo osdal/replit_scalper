@@ -268,6 +268,34 @@ button, input { font-family: inherit; }
 .pill.pending { color: #e8c45e; border-color: rgba(240, 185, 11, .35); background: var(--amber-bg); }
 .pill.neutral { color: var(--muted); background: var(--card-2); }
 
+.banner-admin-list { display: flex; flex-direction: column; gap: 12px; }
+.banner-admin-item {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card-2);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.banner-admin-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; align-items: center; }
+.banner-admin-thumbs { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-start; }
+.banner-admin-thumbs figure { margin: 0; display: flex; flex-direction: column; gap: 4px; }
+.banner-admin-thumbs figcaption { color: var(--muted); font-size: 11px; }
+.banner-thumb {
+  display: block;
+  max-width: 100%;
+  max-height: 150px;
+  min-height: 40px;
+  min-width: 120px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg, #0d1117);
+  object-fit: contain;
+}
+.banner-thumb-mobile { max-height: 110px; }
+.banner-admin-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
 .status-grid {
   display: grid;
   grid-template-columns: 1fr auto;
